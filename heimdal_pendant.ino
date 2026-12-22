@@ -24,6 +24,8 @@
 #include <string.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdarg.h>
 
 // ============================================================================
 // Pemeriksaan lingkungan build
@@ -41,7 +43,7 @@
 // ============================================================================
 // Konfigurasi build
 // ============================================================================
-#define DEBUG_MODE 0          // 1 = log ringkas ke Serial USB 115200 baud
+#define DEBUG_MODE 1          // 1 = log diagnostik ke Serial USB 115200 baud (non-blocking, dengan replay)
 #define USE_EXT_VCC_ENABLE 1  // 1 = P0.13 mengendalikan VCC eksternal (VIN sensor)
 #define EXT_VCC_ACTIVE_HIGH 1 // 1 = P0.13 HIGH berarti VCC eksternal hidup
 
@@ -85,8 +87,13 @@
 #define STOP_ANCHOR_TIMEOUT_MS 150
 #define STALL_TIMEOUT_MS 250
 #define VERIFY_PERIOD_MS 1000
-#define SENSOR_SETTLE_MS 200 // jeda setelah konfigurasi sebelum START diizinkan
-#define SENSOR_BOOT_MS 30
+#define SENSOR_SETTLE_MS 200       // jeda setelah konfigurasi sebelum START diizinkan
+#define SENSOR_BOOT_MS 50          // AN4650: boot internal ~20 ms setelah daya; sisanya untuk rampa VCC
+#define SENSOR_FIND_TIMEOUT_MS 200 // WHO_AM_I di-poll sampai sensor menjawab (390 kHz)
+#define SENSOR_FIND_RETRY_MS 50    // poll WHO_AM_I pada fallback 100 kHz
+#define SENSOR_RESET_TIMEOUT_MS 50 // AN4650: bit SW_RESET kembali 0 dalam ~50 us
+#define SENSOR_INIT_ATTEMPTS 3     // percobaan inisialisasi penuh (pemulihan bus + power-cycle di antaranya)
+#define REG_WRITE_ATTEMPTS 3       // percobaan tulis + readback per register
 #define EXT_VCC_OFF_MS 200
 #define INT1_SELFTEST_MS 200
 
@@ -97,7 +104,13 @@
 #define IND_CONFIRM_TIMEOUT_MS 35000 // SoftDevice memutus prosedur ATT setelah 30 s
 
 #define CMD_MAX_LEN 20
-#define ACQ_STACK_WORDS 768         // 3 KB
+#define ACQ_STACK_WORDS 1024 // 4 KB (log diagnostik memakai vsnprintf di task acq)
+
+#define LOG_LINE_MAX 160            // satu baris log, termasuk CRLF
+#define LOG_LIVE_SIZE 4096u         // ring log live (pangkat 2)
+#define LOG_BOOT_SIZE 4096u         // salinan log sejak boot sampai READY / NOT READY
+#define LOG_ERR_SIZE 1536u          // blok error terakhir
+#define LOG_TX_CHUNK 96u            // byte per Serial.write (buffer CDC TinyUSB 256 byte)
 #define PPI_CH_INT1 9               // kanal PPI aplikasi (SoftDevice S140 memakai 17..31)
 #define TWIM_FREQ_390K 0x06200000UL // 390 kHz: workaround errata nRF52840 [219]
 
@@ -289,6 +302,8 @@ static_assert((STAGE_CAPACITY & (STAGE_CAPACITY - 1u)) == 0, "STAGE_CAPACITY har
 static_assert(STAGE_FAULT_LIMIT < STAGE_CAPACITY, "STAGE_FAULT_LIMIT terlalu besar");
 static_assert(LSM_FTH_WORDS <= 0xFFu, "FTH harus muat di FIFO_CTRL1 (FIFO_CTRL2 ditulis 0)");
 static_assert(HM_MAX_RPN == 12, "MTU 247 harus memberi 12 record per notifikasi");
+static_assert((LOG_LIVE_SIZE & (LOG_LIVE_SIZE - 1u)) == 0, "LOG_LIVE_SIZE harus pangkat 2");
+static_assert(LOG_LINE_MAX >= 64u && LOG_LINE_MAX <= LOG_ERR_SIZE && LOG_TX_CHUNK >= 64u, "ukuran log");
 
 // ============================================================================
 // Format biner protokol (little-endian, packed)
@@ -424,7 +439,31 @@ enum I2cSt : uint8_t
   HM_I2C_DNACK,
   HM_I2C_OVERRUN,
   HM_I2C_SHORT,
-  HM_I2C_TIMEOUT
+  HM_I2C_TIMEOUT,
+  HM_I2C_BUSERR
+};
+enum I2cOp : uint8_t
+{
+  I2C_OP_NONE = 0,
+  I2C_OP_READ,
+  I2C_OP_WRITE
+};
+enum InitStage : uint8_t
+{
+  IS_NONE = 0,
+  IS_PINMAP,
+  IS_POWER,
+  IS_I2C,
+  IS_FIND,
+  IS_STRESS,
+  IS_MODEL,
+  IS_RESET,
+  IS_CONFIG,
+  IS_INT1,
+  IS_FIFO,
+  IS_VERIFY,
+  IS_POSTBLE,
+  IS_RUNTIME
 };
 enum VerifyRes : uint8_t
 {
@@ -505,6 +544,47 @@ struct CmdMsg
   uint8_t data[CMD_MAX_LEN];
 };
 
+struct I2cDiag
+{                              // satu transaksi TWIM, untuk log diagnostik
+  uint8_t op;                  // I2C_OP_READ / I2C_OP_WRITE
+  uint8_t addr;                // alamat 7-bit
+  uint8_t reg;                 // byte pertama TX (alamat register)
+  uint8_t status;              // I2cSt
+  uint8_t errEvt;              // EVENTS_ERROR terlihat
+  uint8_t timeout;             // 1 = transaksi melewati batas waktu
+  uint16_t txLen, rxLen;       // panjang yang diminta
+  uint16_t txAmount, rxAmount; // TXD.AMOUNT / RXD.AMOUNT setelah transaksi
+  uint32_t errorsrc;           // ERRORSRC sebelum dibersihkan
+  uint32_t freq;               // register FREQUENCY
+  uint32_t elapsedUs;
+};
+
+// Model sensor untuk tabel register
+#define HM_MDL_DS3 0x01
+#define HM_MDL_TRC 0x02
+#define HM_MDL_ALL (HM_MDL_DS3 | HM_MDL_TRC)
+
+// Satu register konfigurasi. Mask = bit yang dibandingkan saat readback, diturunkan dari peta bit
+// register ST (lsm6ds3_reg.h, lsm6ds3tr-c_reg.h): bit reserved ("must be set to 0"), bit
+// self-clearing (BOOT, SW_RESET) dan bit perintah (PEDO_RST_STEP) tidak dibandingkan.
+struct RegCfg
+{
+  uint8_t reg;
+  uint8_t val;
+  uint8_t maskDs3;
+  uint8_t maskTrc;
+  uint8_t models;
+  const char *name;
+};
+struct VerifyInfo
+{
+  uint8_t reg;
+  uint8_t expected;
+  uint8_t actual;
+  uint8_t mask;
+  const char *name;
+};
+
 struct SensorInfo
 {
   uint8_t addr;
@@ -555,14 +635,11 @@ constexpr bool hmStrEq(const char *a, const char *b) { return (*a == *b) && ((*a
 static_assert(hmStrEq(ARDUINO_BSP_VERSION, "1.7.0"), "Firmware ini ditulis untuk Adafruit nRF52 core 1.7.0");
 #endif
 
+// LOG(fmt, ...): satu baris log tanpa CRLF (ditambahkan otomatis). Lihat bagian "Log diagnostik".
 #if DEBUG_MODE
-#define DBG(...)                \
-  do                            \
-  {                             \
-    Serial.printf(__VA_ARGS__); \
-  } while (0)
+#define LOG(...) hmLog(__VA_ARGS__)
 #else
-#define DBG(...) \
+#define LOG(...) \
   do             \
   {              \
   } while (0)
@@ -654,6 +731,17 @@ static int8_t s_gpioteCh = -1;
 static bool s_ppiDone = false;
 static uint32_t s_lastVerifyMs = 0, s_verifyI2cFails = 0;
 
+// Diagnostik I2C / inisialisasi (hanya task acq)
+static I2cDiag s_i2cLast;     // transaksi terakhir
+static I2cDiag s_findDiag[2]; // hasil terakhir di 0x6A dan 0x6B
+static I2cDiag s_stressDiag;
+static I2cDiag s_vfyDiag;
+static VerifyInfo s_vfy;
+static uint8_t s_vfyBuf[17]; // 0x06..0x0A, 0x0D..0x0E, 0x10..0x19
+static uint8_t s_initStage = IS_NONE;
+static uint32_t s_i2cRecoveries = 0;
+static bool s_rxAmountNoted = false;
+
 // ============================================================================
 // State loop (BLE)
 // ============================================================================
@@ -683,12 +771,14 @@ static uint8_t s_lastReportedState = 0xFF;
 static uint16_t s_bootNonce = 0, s_sessionCounter = 0;
 static uint16_t s_lastMtuLogged = 0;
 static uint32_t s_lastDebugMs = 0;
+static const char *s_bleStep = "-"; // langkah bleInit() terakhir, untuk log
 
 // Deklarasi awal
 static void acqFault(uint8_t reason, uint32_t flags, bool sensorLevel);
 static void acqFinish(uint8_t reason, uint32_t flags, uint32_t knownFifoLeft);
 static void acqDrain();
 static uint8_t deriveState();
+static void hmLog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 // ============================================================================
 // Utilitas umum
@@ -710,6 +800,289 @@ static void postEvt(uint8_t type, uint8_t code, uint32_t arg)
   e.arg = arg;
   (void)xQueueSend(g_qAcqEvt, &e, 0);
   wakeLoop();
+}
+
+// ============================================================================
+// Log diagnostik (DEBUG_MODE = 1). Tidak pernah memblok dan tidak menunggu port dibuka.
+// - Setiap baris disalin ke RAM (ring live). loop() mengirimnya ke Serial USB hanya sebanyak
+//   ruang kosong buffer CDC (availableForWrite), jadi tanpa PC firmware tetap berjalan normal.
+// - Log sejak boot (sampai READY / NOT READY) dan blok error terakhir disimpan terpisah, lalu
+//   diputar ulang setiap kali Serial Monitor dibuka (DTR naik).
+// - Kolom pertama setiap baris = millis() sejak boot. Dipanggil dari task acq dan loop, tidak
+//   dari ISR dan tidak dari callback BLE.
+// ============================================================================
+#if DEBUG_MODE
+enum : uint8_t
+{
+  LTX_OFF = 0,
+  LTX_BOOT,
+  LTX_ERR_HDR,
+  LTX_ERR,
+  LTX_LIVE_HDR,
+  LTX_LIVE
+};
+static char s_logLive[LOG_LIVE_SIZE];
+static char s_logBoot[LOG_BOOT_SIZE];
+static char s_logErr[LOG_ERR_SIZE];
+static volatile uint32_t s_logLiveW = 0; // posisi tulis absolut ring live (berjalan bebas)
+static volatile uint32_t s_logBootLen = 0;
+static volatile uint32_t s_logLiveAfterBoot = 0; // posisi live tepat sesudah baris terakhir log boot
+static volatile uint32_t s_logErrLen = 0;
+static volatile uint32_t s_logErrSeq = 0; // nomor blok error, bertambah tiap blok baru
+static volatile bool s_logBootOpen = true;
+static volatile bool s_logErrCapture = false;
+static uint32_t s_logLiveR = 0; // hanya loop
+static uint32_t s_logTxPos = 0, s_logTxSeq = 0, s_logDropped = 0;
+static bool s_logDropNote = false;
+static uint8_t s_logTxState = LTX_OFF;
+#endif
+
+static void logPut(const char *s, uint32_t n)
+{
+#if DEBUG_MODE
+  taskENTER_CRITICAL();
+  const uint32_t w = s_logLiveW;
+  for (uint32_t i = 0; i < n; i++)
+    s_logLive[(w + i) & (LOG_LIVE_SIZE - 1u)] = s[i];
+  s_logLiveW = w + n;
+  if (s_logBootOpen)
+  {
+    if (s_logBootLen + n <= LOG_BOOT_SIZE)
+    {
+      memcpy(&s_logBoot[s_logBootLen], s, n);
+      s_logBootLen = s_logBootLen + n;
+      s_logLiveAfterBoot = w + n;
+    }
+    else
+    {
+      s_logBootOpen = false; // log boot tetap berupa awalan yang utuh
+    }
+  }
+  if (s_logErrCapture && s_logErrLen + n <= LOG_ERR_SIZE)
+  {
+    memcpy(&s_logErr[s_logErrLen], s, n);
+    s_logErrLen = s_logErrLen + n;
+  }
+  taskEXIT_CRITICAL();
+#else
+  (void)s;
+  (void)n;
+#endif
+}
+
+static void hmLog(const char *fmt, ...)
+{
+#if DEBUG_MODE
+  char line[LOG_LINE_MAX];
+  int p = snprintf(line, sizeof(line), "%7lu ", (unsigned long)millis());
+  if (p < 0)
+    p = 0;
+  va_list ap;
+  va_start(ap, fmt);
+  const int n = vsnprintf(line + p, sizeof(line) - (size_t)p, fmt, ap);
+  va_end(ap);
+  uint32_t len = (uint32_t)p + ((n > 0) ? (uint32_t)n : 0u);
+  if (len > sizeof(line) - 3u)
+    len = sizeof(line) - 3u; // terpotong: tetap diakhiri CRLF
+  line[len++] = '\r';
+  line[len++] = '\n';
+  logPut(line, len);
+#else
+  (void)fmt;
+#endif
+}
+
+// Blok error: baris yang ditulis sejak logErrBegin() sampai logErrEnd() disimpan sebagai
+// "error terakhir" dan ikut diputar ulang saat Serial Monitor dibuka.
+static void logErrBegin()
+{
+#if DEBUG_MODE
+  taskENTER_CRITICAL();
+  s_logErrLen = 0;
+  s_logErrSeq = s_logErrSeq + 1u;
+  s_logErrCapture = true;
+  taskEXIT_CRITICAL();
+#endif
+}
+
+static void logErrEnd()
+{
+#if DEBUG_MODE
+  s_logErrCapture = false;
+#endif
+}
+
+static bool logErrActive()
+{
+#if DEBUG_MODE
+  return s_logErrCapture;
+#else
+  return false;
+#endif
+}
+
+static void logBootClose()
+{
+#if DEBUG_MODE
+  s_logBootOpen = false;
+#endif
+}
+
+#if DEBUG_MODE
+static uint32_t logFmt(char *buf, uint32_t cap, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+static uint32_t logFmt(char *buf, uint32_t cap, const char *fmt, ...)
+{
+  va_list ap;
+  va_start(ap, fmt);
+  const int n = vsnprintf(buf, cap, fmt, ap);
+  va_end(ap);
+  if (n <= 0)
+    return 0;
+  return ((uint32_t)n < cap) ? (uint32_t)n : (cap - 1u);
+}
+
+// Potongan berikutnya untuk Serial. 0 = hanya pindah state.
+static uint32_t logNextChunk(char *buf, uint32_t cap)
+{
+  uint32_t n = 0;
+  switch (s_logTxState)
+  {
+  case LTX_OFF:
+    n = logFmt(buf, cap, "\r\n===== %s fw %u.%u.%u: replay log boot (%lu byte) =====\r\n",
+               BLE_DEVICE_NAME, (unsigned)FW_VERSION_MAJOR, (unsigned)FW_VERSION_MINOR,
+               (unsigned)FW_VERSION_PATCH, (unsigned long)s_logBootLen);
+    s_logTxState = LTX_BOOT;
+    s_logTxPos = 0;
+    break;
+  case LTX_BOOT:
+  {
+    taskENTER_CRITICAL();
+    const uint32_t len = s_logBootLen;
+    if (s_logTxPos < len)
+    {
+      n = hmMinU32(len - s_logTxPos, cap);
+      memcpy(buf, &s_logBoot[s_logTxPos], n);
+      s_logTxPos += n;
+    }
+    else
+    {
+      const uint32_t w = s_logLiveW;
+      uint32_t start = s_logBootOpen ? w : s_logLiveAfterBoot; // masih boot: semua sudah di log boot
+      const uint32_t oldest = (w > LOG_LIVE_SIZE) ? (w - LOG_LIVE_SIZE) : 0u;
+      if ((int32_t)(start - oldest) < 0)
+      {
+        s_logDropped += oldest - start;
+        s_logDropNote = true;
+        start = oldest;
+      }
+      s_logLiveR = start;
+      s_logTxState = LTX_ERR_HDR;
+    }
+    taskEXIT_CRITICAL();
+    break;
+  }
+  case LTX_ERR_HDR:
+  {
+    taskENTER_CRITICAL();
+    const uint32_t seq = s_logErrSeq, len = s_logErrLen;
+    taskEXIT_CRITICAL();
+    if (seq == 0u || len == 0u)
+    {
+      s_logTxState = LTX_LIVE_HDR;
+      break;
+    }
+    n = logFmt(buf, cap, "===== replay error terakhir (blok #%lu, %lu byte) =====\r\n",
+               (unsigned long)seq, (unsigned long)len);
+    s_logTxSeq = seq;
+    s_logTxPos = 0;
+    s_logTxState = LTX_ERR;
+    break;
+  }
+  case LTX_ERR:
+  {
+    taskENTER_CRITICAL();
+    const bool same = (s_logErrSeq == s_logTxSeq);
+    const uint32_t len = s_logErrLen;
+    if (same && s_logTxPos < len)
+    {
+      n = hmMinU32(len - s_logTxPos, cap);
+      memcpy(buf, &s_logErr[s_logTxPos], n);
+      s_logTxPos += n;
+    }
+    taskEXIT_CRITICAL();
+    if (n == 0u)
+    {
+      if (!same)
+        n = logFmt(buf, cap, "[LOG] blok error diganti saat replay; lihat log live\r\n");
+      s_logTxState = LTX_LIVE_HDR;
+    }
+    break;
+  }
+  case LTX_LIVE_HDR:
+    n = logFmt(buf, cap, "===== log live (uptime %lu ms) =====\r\n", (unsigned long)millis());
+    s_logTxState = LTX_LIVE;
+    break;
+  default:
+  { // LTX_LIVE
+    if (s_logDropNote)
+    {
+      n = logFmt(buf, cap, "[LOG] %lu byte log hilang (buffer penuh sebelum terkirim)\r\n",
+                 (unsigned long)s_logDropped);
+      s_logDropNote = false;
+      break;
+    }
+    taskENTER_CRITICAL();
+    const uint32_t w = s_logLiveW;
+    if (w - s_logLiveR > LOG_LIVE_SIZE)
+    { // pembaca tertinggal: data tertua sudah tertimpa
+      s_logDropped += (w - LOG_LIVE_SIZE) - s_logLiveR;
+      s_logLiveR = w - LOG_LIVE_SIZE;
+      s_logDropNote = true;
+    }
+    if (!s_logDropNote)
+    {
+      const uint32_t r = s_logLiveR & (LOG_LIVE_SIZE - 1u);
+      n = hmMinU32(hmMinU32(w - s_logLiveR, cap), LOG_LIVE_SIZE - r);
+      memcpy(buf, &s_logLive[r], n);
+      s_logLiveR += n;
+    }
+    taskEXIT_CRITICAL();
+    break;
+  }
+  }
+  return n;
+}
+#endif
+
+// Dipanggil dari loop(): kirim log sebanyak ruang kosong buffer CDC, tanpa menunggu.
+static void logService()
+{
+#if DEBUG_MODE
+  if (Serial.dtr() == 0)
+  { // port tertutup: log tetap tersimpan di RAM
+    s_logTxState = LTX_OFF;
+    return;
+  }
+  char buf[LOG_TX_CHUNK];
+  bool wrote = false;
+  for (uint32_t guard = 0; guard < 24u; guard++)
+  {
+    const int room = Serial.availableForWrite();
+    if (room < (int)LOG_TX_CHUNK)
+      break; // header selalu muat utuh dalam satu potongan
+    const uint32_t n = logNextChunk(buf, LOG_TX_CHUNK);
+    if (n == 0u)
+    {
+      if (s_logTxState == LTX_LIVE && !s_logDropNote)
+        break; // tidak ada log baru
+      continue;
+    }
+    (void)Serial.write((const uint8_t *)buf, n);
+    wrote = true;
+  }
+  if (wrote)
+    Serial.flush();
+#endif
 }
 
 // ============================================================================
@@ -759,7 +1132,135 @@ static void acqWaitUs(uint32_t us)
 
 // ============================================================================
 // I2C: TWIM1 langsung ke P0.17/P0.20 (library Wire tidak dipakai). Hanya dari task acq.
+//
+// Penyelesaian transaksi mengikuti driver resmi Nordic nrfx_twim (xfer_completeness_check):
+// TXD.AMOUNT dibandingkan bila ada fase tulis, RXD.AMOUNT hanya bila ada fase baca.
+// Transaksi write-only tidak memulai kanal RXD, sehingga RXD.AMOUNT ("bytes transferred in the
+// last transaction") tidak menggambarkan transaksi tersebut dan dapat masih berisi jumlah byte
+// pembacaan sebelumnya. Membandingkannya dengan 0 membuat setiap penulisan register gagal.
 // ============================================================================
+static const char *i2cStName(uint8_t st)
+{
+  switch (st)
+  {
+  case HM_I2C_OK:
+    return "HM_I2C_OK";
+  case HM_I2C_ANACK:
+    return "HM_I2C_ANACK";
+  case HM_I2C_DNACK:
+    return "HM_I2C_DNACK";
+  case HM_I2C_OVERRUN:
+    return "HM_I2C_OVERRUN";
+  case HM_I2C_SHORT:
+    return "HM_I2C_SHORT";
+  case HM_I2C_TIMEOUT:
+    return "HM_I2C_TIMEOUT";
+  case HM_I2C_BUSERR:
+    return "HM_I2C_BUSERR";
+  default:
+    return "HM_I2C_?";
+  }
+}
+
+static const char *stageName(uint8_t s)
+{
+  switch (s)
+  {
+  case IS_PINMAP:
+    return "PIN_MAP";
+  case IS_POWER:
+    return "POWER";
+  case IS_I2C:
+    return "I2C_INIT";
+  case IS_FIND:
+    return "FIND_ADDRESS";
+  case IS_STRESS:
+    return "I2C_STRESS";
+  case IS_MODEL:
+    return "WHO_AM_I_MODEL";
+  case IS_RESET:
+    return "SOFTWARE_RESET";
+  case IS_CONFIG:
+    return "REGISTER_CONFIG";
+  case IS_INT1:
+    return "INT1_PPI";
+  case IS_FIFO:
+    return "FIFO_INT1_SELFTEST";
+  case IS_VERIFY:
+    return "FINAL_VERIFY";
+  case IS_POSTBLE:
+    return "POST_BLE_VERIFY";
+  case IS_RUNTIME:
+    return "RUNTIME";
+  default:
+    return "NONE";
+  }
+}
+
+static uint32_t twimFreqHz(uint32_t f)
+{
+  if (f == TWIM_FREQ_390K)
+    return 390000UL; // errata nRF52840 [219]
+  if (f == TWIM_FREQUENCY_FREQUENCY_K400)
+    return 400000UL;
+  if (f == TWIM_FREQUENCY_FREQUENCY_K250)
+    return 250000UL;
+  if (f == TWIM_FREQUENCY_FREQUENCY_K100)
+    return 100000UL;
+  return 0;
+}
+
+static unsigned long pselPin(uint32_t psel)
+{ // PSEL: port*32 + pin; bit CONNECT = 1 -> tidak terhubung
+  if (psel & TWIM_PSEL_SDA_CONNECT_Msk)
+    return 0xFFFFFFFFUL;
+  return (unsigned long)(psel & (TWIM_PSEL_SDA_PIN_Msk | TWIM_PSEL_SDA_PORT_Msk));
+}
+
+static const char *modelName(uint8_t m)
+{
+  return (m == HM_MODEL_LSM6DS3) ? "LSM6DS3" : (m == HM_MODEL_LSM6DS3TRC) ? "LSM6DS3TR-C"
+                                                                          : "tidak dikenal";
+}
+
+static void logI2cDiag(const I2cDiag &d)
+{
+  LOG("[ERROR] Transaction=%s addr=0x%02X reg=0x%02X tx_len=%u rx_len=%u",
+      (d.op == I2C_OP_READ) ? "READ" : (d.op == I2C_OP_WRITE) ? "WRITE"
+                                                              : "-",
+      (unsigned)d.addr, (unsigned)d.reg, (unsigned)d.txLen, (unsigned)d.rxLen);
+  LOG("[ERROR] I2C_STATUS=%s", i2cStName(d.status));
+  LOG("[ERROR] TXD.AMOUNT=%u RXD.AMOUNT=%u%s", (unsigned)d.txAmount, (unsigned)d.rxAmount,
+      (d.rxLen == 0u) ? " (RXD tidak dipakai pada transaksi write-only)" : "");
+  LOG("[ERROR] ERRORSRC=0x%08lX (sebelum dibersihkan) ERROR_EVENT=%u", (unsigned long)d.errorsrc, (unsigned)d.errEvt);
+  LOG("[ERROR] Timeout=%s elapsed=%lu us clock=%lu Hz", d.timeout ? "YA" : "tidak",
+      (unsigned long)d.elapsedUs, (unsigned long)twimFreqHz(d.freq));
+}
+
+// Memulai blok error baru (lihat logErrBegin) dengan nama fungsi dan tahap inisialisasi.
+static void logFailBegin(const char *what, const char *fn)
+{
+  logErrBegin();
+  LOG("[ERROR] %s", what);
+  LOG("[ERROR] Function=%s Stage=%s", fn, stageName(s_initStage));
+}
+
+static void logRegFail(const char *fn, const char *name, uint8_t reg, uint8_t expected, uint8_t mask,
+                       bool haveActual, uint8_t actual, const char *why, const I2cDiag &d,
+                       uint32_t tries, uint32_t maxTries)
+{
+  logFailBegin("Register configuration failed", fn);
+  LOG("[ERROR] Register=%s", name);
+  LOG("[ERROR] Address=0x%02X", (unsigned)reg);
+  LOG("[ERROR] Expected=0x%02X Mask=0x%02X", (unsigned)expected, (unsigned)mask);
+  if (haveActual)
+    LOG("[ERROR] Actual=0x%02X", (unsigned)actual);
+  else
+    LOG("[ERROR] Actual=tidak terbaca");
+  LOG("[ERROR] Failure=%s Attempts=%lu/%lu", why, (unsigned long)tries, (unsigned long)maxTries);
+  logI2cDiag(d);
+}
+
 static void i2cPinsCfg(nrf_gpio_pin_dir_t dir, nrf_gpio_pin_pull_t pull)
 {
   nrf_gpio_cfg(PIN_IMU_SCL, dir, NRF_GPIO_PIN_INPUT_CONNECT, pull, NRF_GPIO_PIN_S0D1, NRF_GPIO_PIN_NOSENSE);
@@ -797,7 +1298,10 @@ static void i2cBusRecover()
   nrf_gpio_pin_set(PIN_IMU_SDA);
   i2cPinsCfg(NRF_GPIO_PIN_DIR_OUTPUT, NRF_GPIO_PIN_PULLUP); // S0D1: 1 = dilepas, 0 = ditarik ke GND
   acqWaitUs(10);
-  for (int i = 0; i < 9 && !nrf_gpio_pin_read(PIN_IMU_SDA); i++)
+  const uint32_t sdaBefore = nrf_gpio_pin_read(PIN_IMU_SDA);
+  const uint32_t sclBefore = nrf_gpio_pin_read(PIN_IMU_SCL);
+  uint32_t pulses = 0;
+  for (; pulses < 9u && !nrf_gpio_pin_read(PIN_IMU_SDA); pulses++)
   {
     nrf_gpio_pin_clear(PIN_IMU_SCL);
     acqWaitUs(5);
@@ -812,14 +1316,34 @@ static void i2cBusRecover()
   acqWaitUs(5);
   nrf_gpio_pin_set(PIN_IMU_SDA);
   acqWaitUs(5);
+  const uint32_t sdaAfter = nrf_gpio_pin_read(PIN_IMU_SDA);
   twimEnable(freq);
+  s_i2cRecoveries++;
+  LOG("[I2C] Bus recovery #%lu: sebelum SDA=%lu SCL=%lu, %lu pulsa SCL, sesudah SDA=%lu",
+      (unsigned long)s_i2cRecoveries, (unsigned long)sdaBefore, (unsigned long)sclBefore,
+      (unsigned long)pulses, (unsigned long)sdaAfter);
 }
 
-// Satu transaksi: tulis tx (alamat register [+ data]), lalu repeated start dan baca rx.
+// Satu transaksi: tulis tx (alamat register [+ data]), lalu repeated start dan baca rx bila rxLen > 0.
+// Hasil dan isi register TWIM dicatat di s_i2cLast untuk log.
 static I2cSt twimXfer(const uint8_t *tx, uint32_t txLen, uint8_t *rx, uint32_t rxLen)
 {
   const uint32_t bitUs = (s_twimFreq == TWIM_FREQUENCY_FREQUENCY_K100) ? 10UL : 3UL;
   const uint32_t timeoutUs = 2000UL + (txLen + rxLen + 2UL) * 9UL * bitUs * 2UL;
+  I2cDiag &d = s_i2cLast;
+  d.op = (rxLen != 0u) ? I2C_OP_READ : I2C_OP_WRITE;
+  d.addr = s_i2cAddr;
+  d.reg = (txLen != 0u) ? tx[0] : 0u;
+  d.status = HM_I2C_OK;
+  d.errEvt = 0;
+  d.timeout = 0;
+  d.txLen = (uint16_t)txLen;
+  d.rxLen = (uint16_t)rxLen;
+  d.txAmount = 0;
+  d.rxAmount = 0;
+  d.errorsrc = 0;
+  d.freq = s_twimFreq;
+  d.elapsedUs = 0;
 
   HM_TWIM->ADDRESS = s_i2cAddr;
   HM_TWIM->EVENTS_STOPPED = 0;
@@ -830,48 +1354,78 @@ static I2cSt twimXfer(const uint8_t *tx, uint32_t txLen, uint8_t *rx, uint32_t r
   HM_TWIM->ERRORSRC = TWIM_ERRORSRC_ANACK_Msk | TWIM_ERRORSRC_DNACK_Msk | TWIM_ERRORSRC_OVERRUN_Msk;
   HM_TWIM->TXD.PTR = (uint32_t)tx;
   HM_TWIM->TXD.MAXCNT = txLen;
-  HM_TWIM->RXD.PTR = (uint32_t)rx;
-  HM_TWIM->RXD.MAXCNT = rxLen;
-  HM_TWIM->SHORTS = rxLen ? (TWIM_SHORTS_LASTTX_STARTRX_Msk | TWIM_SHORTS_LASTRX_STOP_Msk)
-                          : TWIM_SHORTS_LASTTX_STOP_Msk;
+  if (rxLen != 0u)
+  {
+    HM_TWIM->RXD.PTR = (uint32_t)rx;
+    HM_TWIM->RXD.MAXCNT = rxLen;
+    HM_TWIM->SHORTS = TWIM_SHORTS_LASTTX_STARTRX_Msk | TWIM_SHORTS_LASTRX_STOP_Msk;
+  }
+  else
+  {
+    HM_TWIM->SHORTS = TWIM_SHORTS_LASTTX_STOP_Msk; // kanal RXD tidak dipakai sama sekali
+  }
   HM_TWIM->TASKS_RESUME = 1;
   HM_TWIM->TASKS_STARTTX = 1;
 
-  bool sawError = false;
   const uint32_t t0 = tmrNowAcq();
   while (!HM_TWIM->EVENTS_STOPPED)
   {
     if (HM_TWIM->EVENTS_ERROR)
-    { // NACK: lanjutkan lalu STOP (pola driver nrfx_twim)
+    { // NACK: RESUME lalu STOP (pola blocking nrfx_twim)
       HM_TWIM->EVENTS_ERROR = 0;
-      sawError = true;
+      d.errEvt = 1;
+      HM_TWIM->SHORTS = 0; // tidak ada fase lanjutan dari shortcut
       HM_TWIM->TASKS_RESUME = 1;
       HM_TWIM->TASKS_STOP = 1;
     }
     if ((uint32_t)(tmrNowAcq() - t0) > timeoutUs)
     {
+      d.timeout = 1;
+      d.elapsedUs = (uint32_t)(tmrNowAcq() - t0);
+      d.errorsrc = HM_TWIM->ERRORSRC;
+      d.txAmount = (uint16_t)HM_TWIM->TXD.AMOUNT;
+      d.rxAmount = (uint16_t)HM_TWIM->RXD.AMOUNT;
+      d.status = HM_I2C_TIMEOUT;
       HM_TWIM->SHORTS = 0;
       i2cBusRecover();
       return HM_I2C_TIMEOUT;
     }
   }
+  d.elapsedUs = (uint32_t)(tmrNowAcq() - t0);
   HM_TWIM->EVENTS_STOPPED = 0;
   HM_TWIM->SHORTS = 0;
+  d.txAmount = (uint16_t)HM_TWIM->TXD.AMOUNT;
+  d.rxAmount = (uint16_t)HM_TWIM->RXD.AMOUNT;
   const uint32_t src = HM_TWIM->ERRORSRC;
+  d.errorsrc = src;        // dicatat sebelum dibersihkan
   HM_TWIM->ERRORSRC = src; // tulis 1 untuk membersihkan
-  if (sawError || src)
+  I2cSt r = HM_I2C_OK;
+  if (d.errEvt || src)
   {
     if (src & TWIM_ERRORSRC_ANACK_Msk)
-      return HM_I2C_ANACK;
-    if (src & TWIM_ERRORSRC_DNACK_Msk)
-      return HM_I2C_DNACK;
-    if (src & TWIM_ERRORSRC_OVERRUN_Msk)
-      return HM_I2C_OVERRUN;
-    return HM_I2C_DNACK;
+      r = HM_I2C_ANACK;
+    else if (src & TWIM_ERRORSRC_DNACK_Msk)
+      r = HM_I2C_DNACK;
+    else if (src & TWIM_ERRORSRC_OVERRUN_Msk)
+      r = HM_I2C_OVERRUN;
+    else
+      r = HM_I2C_BUSERR;
   }
-  if (HM_TWIM->TXD.AMOUNT != txLen || HM_TWIM->RXD.AMOUNT != rxLen)
-    return HM_I2C_SHORT;
-  return HM_I2C_OK;
+  else if ((txLen != 0u && d.txAmount != txLen) || (rxLen != 0u && d.rxAmount != rxLen))
+  {
+    r = HM_I2C_SHORT; // tidak lengkap tanpa error: reset state machine TWIM (nrfx)
+    HM_TWIM->ENABLE = TWIM_ENABLE_ENABLE_Disabled;
+    HM_TWIM->ENABLE = TWIM_ENABLE_ENABLE_Enabled;
+  }
+  d.status = (uint8_t)r;
+  if (rxLen == 0u && r == HM_I2C_OK && !s_rxAmountNoted)
+  { // sekali per boot: bukti perilaku RXD.AMOUNT
+    s_rxAmountNoted = true;
+    LOG("[I2C] Write-only pertama: TXD.AMOUNT=%u RXD.AMOUNT=%u (%s)", (unsigned)d.txAmount, (unsigned)d.rxAmount,
+        (d.rxAmount != 0u) ? "RXD.AMOUNT sisa transaksi baca sebelumnya; cek lama menolak ini sebagai HM_I2C_SHORT"
+                           : "RXD.AMOUNT tidak tersisa");
+  }
+  return r;
 }
 
 static I2cSt regRead(uint8_t reg, uint8_t *dst, uint32_t len)
@@ -887,18 +1441,103 @@ static I2cSt regWrite(uint8_t reg, uint8_t val)
   return twimXfer(s_i2cTx, 2, nullptr, 0);
 }
 
-static bool regWriteVerify(uint8_t reg, uint8_t val)
-{
-  if (regWrite(reg, val) != HM_I2C_OK)
-    return false;
-  if (regRead(reg, s_i2cRx, 1) != HM_I2C_OK)
-    return false;
-  return s_i2cRx[0] == val;
-}
-
 // ============================================================================
 // Sensor LSM6DS3 / LSM6DS3TR-C
 // ============================================================================
+// Urutan tulis: BDU/IF_INC, FIFO bypass, filter dan mode, sumbu (DS3), FIFO, interrupt, lalu ODR
+// accel dan gyro paling akhir. Mask per model dari peta bit ST:
+//   CTRL3_C  b7 BOOT, b0 SW_RESET self-clearing          CTRL2_G  b0 reserved
+//   CTRL4_C  DS3 b1 / TR-C b0 reserved                     CTRL5_C  DS3 b4 reserved
+//   CTRL6_C  DS3 b3..0 / TR-C b2 reserved                  CTRL7_G  DS3 b1..0 / TR-C b3,b1..0 reserved
+//   CTRL8_XL DS3 b4,b3,b1 / TR-C b1 reserved               CTRL9_XL DS3 b7..6,b1..0 reserved
+//   CTRL10_C DS3 b7..6 reserved, b1 PEDO_RST_STEP perintah FIFO_CTRL2 b5..4 reserved
+//   FIFO_CTRL3 b7..6 reserved   FIFO_CTRL4 DS3 b7 reserved FIFO_CTRL5 b7 reserved
+static const RegCfg kRegCfg[] = {
+    {LSM_CTRL3_C, LSM_VAL_CTRL3_C, 0x7E, 0x7E, HM_MDL_ALL, "CTRL3_C"},
+    {LSM_FIFO_CTRL5, LSM_VAL_FIFO_CTRL5_OFF, 0x7F, 0x7F, HM_MDL_ALL, "FIFO_CTRL5"},
+    {LSM_CTRL4_C, 0x00, 0xFD, 0xFE, HM_MDL_ALL, "CTRL4_C"},                // DS3: XL_BW_SCAL_ODR=0 (bandwidth dari ODR); TR-C: LPF1_SEL_G=0
+    {LSM_CTRL5_C, 0x00, 0xEF, 0xFF, HM_MDL_ALL, "CTRL5_C"},                // tanpa self-test, tanpa rounding
+    {LSM_CTRL6_C, 0x00, 0xF0, 0xFB, HM_MDL_ALL, "CTRL6_C"},                // XL_HM_MODE=0 -> accel high-performance
+    {LSM_CTRL7_G, 0x00, 0xFC, 0xF4, HM_MDL_ALL, "CTRL7_G"},                // G_HM_MODE=0 -> gyro high-performance, HPF mati
+    {LSM_CTRL8_XL, 0x00, 0xE5, 0xFD, HM_MDL_ALL, "CTRL8_XL"},              // LPF2/HPF accel mati
+    {LSM_CTRL9_XL, LSM_DS3_AXES_MASK, 0x3C, 0x00, HM_MDL_DS3, "CTRL9_XL"}, // DS3: Xen/Yen/Zen accel (= default)
+    {LSM_CTRL10_C, LSM_DS3_AXES_MASK, 0x3D, 0x00, HM_MDL_DS3, "CTRL10_C"}, // DS3: Xen/Yen/Zen gyro (= default)
+    {LSM_FIFO_CTRL1, (uint8_t)(LSM_FTH_WORDS & 0xFFu), 0xFF, 0xFF, HM_MDL_ALL, "FIFO_CTRL1"},
+    {LSM_FIFO_CTRL2, 0x00, 0xCF, 0xCF, HM_MDL_ALL, "FIFO_CTRL2"}, // FTH[11:8]=0, timer/pedometer tidak masuk FIFO
+    {LSM_FIFO_CTRL3, LSM_VAL_FIFO_CTRL3, 0x3F, 0x3F, HM_MDL_ALL, "FIFO_CTRL3"},
+    {LSM_FIFO_CTRL4, 0x00, 0x7F, 0xFF, HM_MDL_ALL, "FIFO_CTRL4"}, // data set 3 dan 4 tidak dipakai
+    {LSM_INT1_CTRL, LSM_VAL_INT1_CTRL, 0xFF, 0xFF, HM_MDL_ALL, "INT1_CTRL"},
+    {LSM_INT2_CTRL, 0x00, 0xFF, 0xFF, HM_MDL_ALL, "INT2_CTRL"},
+    {LSM_CTRL1_XL, LSM_VAL_CTRL1_XL, 0xFF, 0xFF, HM_MDL_ALL, "CTRL1_XL"},
+    {LSM_CTRL2_G, LSM_VAL_CTRL2_G, 0xFE, 0xFE, HM_MDL_ALL, "CTRL2_G"},
+};
+
+// AN4650 (alur software reset): gyro power-down dan accel high-performance sebelum SW_RESET.
+static const RegCfg kPreReset[] = {
+    {LSM_CTRL2_G, 0x00, 0xFE, 0xFE, HM_MDL_ALL, "CTRL2_G"},
+    {LSM_CTRL6_C, 0x00, 0xF0, 0xFB, HM_MDL_ALL, "CTRL6_C"},
+};
+
+static inline uint8_t modelBit() { return (s_sens.model == HM_MODEL_LSM6DS3) ? HM_MDL_DS3 : HM_MDL_TRC; }
+static inline uint8_t cfgMask(const RegCfg &c) { return (s_sens.model == HM_MODEL_LSM6DS3) ? c.maskDs3 : c.maskTrc; }
+
+static uint32_t odrHz(uint8_t code)
+{ // kode ODR 4-bit -> Hz (0001 = 12,5 Hz dibulatkan 13)
+  static const uint16_t t[11] = {0, 13, 26, 52, 104, 208, 416, 833, 1660, 3330, 6660};
+  return (code < 11u) ? t[code] : 0u;
+}
+
+// Tulis lalu baca balik satu register. Bit di luar mask tidak dibandingkan; semua bit fungsi
+// yang ditulis firmware ikut dibandingkan. Percobaan dibatasi REG_WRITE_ATTEMPTS.
+static bool regWriteVerifyM(const RegCfg &c, const char *fn, bool quietOk)
+{
+  const uint8_t mask = cfgMask(c);
+  I2cDiag fail;
+  memset(&fail, 0, sizeof(fail));
+  bool haveActual = false;
+  uint8_t actual = 0;
+  const char *why = "-";
+  for (uint32_t a = 1; a <= REG_WRITE_ATTEMPTS; a++)
+  {
+    if (regWrite(c.reg, c.val) != HM_I2C_OK)
+    {
+      fail = s_i2cLast;
+      haveActual = false;
+      why = "write";
+    }
+    else if (regRead(c.reg, s_i2cRx, 1) != HM_I2C_OK)
+    {
+      fail = s_i2cLast;
+      haveActual = false;
+      why = "readback";
+    }
+    else
+    {
+      actual = s_i2cRx[0];
+      if (((actual ^ c.val) & mask) == 0u)
+      {
+        if (!quietOk)
+        {
+          if (mask == 0xFFu)
+            LOG("[REG] %s write=0x%02X read=0x%02X OK", c.name, (unsigned)c.val, (unsigned)actual);
+          else
+            LOG("[REG] %s write=0x%02X read=0x%02X mask=0x%02X OK", c.name, (unsigned)c.val, (unsigned)actual, (unsigned)mask);
+        }
+        if (a > 1u)
+          LOG("[WARN] %s berhasil pada percobaan %lu/%u", c.name, (unsigned long)a, (unsigned)REG_WRITE_ATTEMPTS);
+        return true;
+      }
+      fail = s_i2cLast;
+      haveActual = true;
+      why = "mismatch";
+    }
+    if (a < REG_WRITE_ATTEMPTS)
+      vTaskDelay(pdMS_TO_TICKS(1));
+  }
+  logRegFail(fn, c.name, c.reg, c.val, mask, haveActual, actual, why, fail, REG_WRITE_ATTEMPTS, REG_WRITE_ATTEMPTS);
+  return false;
+}
+
 static void extVccSet(bool on)
 {
 #if USE_EXT_VCC_ENABLE
@@ -919,9 +1558,9 @@ static void acqNoteI2cError()
   }
 }
 
-static bool sensFind()
+static bool sensFindOnce()
 {
-  static const uint8_t cand[2] = {0x6A, 0x6B}; // SA0 ke GND (diharapkan) / SA0 ke VDD
+  static const uint8_t cand[2] = {0x6A, 0x6B}; // SA0 ke GND / SA0 ke VDD
   for (uint32_t i = 0; i < 2u; i++)
   {
     s_i2cAddr = cand[i];
@@ -931,7 +1570,32 @@ static bool sensFind()
       s_sens.whoami = s_i2cRx[0];
       return true;
     }
+    s_findDiag[i] = s_i2cLast;
   }
+  return false;
+}
+
+// Sensor baru menjawab setelah boot internal selesai, jadi WHO_AM_I di-poll sampai timeout.
+static bool sensFind(uint32_t timeoutMs)
+{
+  memset(s_findDiag, 0, sizeof(s_findDiag));
+  const uint32_t t0 = millis();
+  uint32_t tries = 0;
+  for (;;)
+  {
+    tries++;
+    if (sensFindOnce())
+    {
+      LOG("[I2C] Sensor menjawab di 0x%02X (percobaan ke-%lu, %lu ms)", (unsigned)s_sens.addr,
+          (unsigned long)tries, (unsigned long)(millis() - t0));
+      return true;
+    }
+    if ((uint32_t)(millis() - t0) >= timeoutMs)
+      break;
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
+  LOG("[I2C] Tidak ada jawaban: 0x6A=%s 0x6B=%s (%lu percobaan, %lu ms)", i2cStName(s_findDiag[0].status),
+      i2cStName(s_findDiag[1].status), (unsigned long)tries, (unsigned long)(millis() - t0));
   return false;
 }
 
@@ -941,67 +1605,113 @@ static bool i2cStress()
   for (uint32_t i = 0; i < 16u; i++)
   {
     if (regRead(LSM_WHO_AM_I, s_i2cRx, 1) != HM_I2C_OK)
+    {
+      s_stressDiag = s_i2cLast;
+      LOG("[I2C] Uji WHO_AM_I gagal pada pembacaan %lu/16: %s", (unsigned long)(i + 1u), i2cStName(s_stressDiag.status));
       return false;
+    }
     if (s_i2cRx[0] != s_sens.whoami)
+    {
+      s_stressDiag = s_i2cLast;
+      LOG("[I2C] Uji WHO_AM_I: nilai berubah 0x%02X -> 0x%02X pada pembacaan %lu/16", (unsigned)s_sens.whoami,
+          (unsigned)s_i2cRx[0], (unsigned long)(i + 1u));
+      return false;
+    }
+  }
+  LOG("[I2C] Uji 16x WHO_AM_I OK pada %lu Hz", (unsigned long)twimFreqHz(s_twimFreq));
+  return true;
+}
+
+// Alur reset AN4650: gyro power-down, accel high-performance, SW_RESET = 1 (BOOT tidak boleh
+// bersamaan), lalu tunggu bit SW_RESET kembali 0. NACK sesaat selama reset ditoleransi.
+static bool sensSoftReset()
+{
+  for (uint32_t i = 0; i < sizeof(kPreReset) / sizeof(kPreReset[0]); i++)
+  {
+    if (!regWriteVerifyM(kPreReset[i], "sensSoftReset", false))
       return false;
   }
+  if (regRead(LSM_CTRL3_C, s_i2cRx, 1) != HM_I2C_OK)
+  {
+    const I2cDiag d = s_i2cLast;
+    logFailBegin("Software reset: CTRL3_C tidak terbaca", "sensSoftReset");
+    logI2cDiag(d);
+    return false;
+  }
+  const uint8_t before = s_i2cRx[0];
+  const uint8_t cmd = (uint8_t)((before & 0x7Eu) | 0x01u);
+  if (regWrite(LSM_CTRL3_C, cmd) != HM_I2C_OK)
+  {
+    const I2cDiag d = s_i2cLast;
+    logRegFail("sensSoftReset", "CTRL3_C (SW_RESET)", LSM_CTRL3_C, cmd, 0x01, false, 0, "write", d, 1, 1);
+    return false;
+  }
+  const uint32_t t0 = millis();
+  uint32_t polls = 0, fails = 0;
+  uint8_t last = 0;
+  bool haveLast = false, done = false;
+  acqWaitUs(100);
+  for (;;)
+  {
+    polls++;
+    if (regRead(LSM_CTRL3_C, s_i2cRx, 1) == HM_I2C_OK)
+    {
+      last = s_i2cRx[0];
+      haveLast = true;
+      if ((last & 0x01u) == 0u)
+      {
+        done = true;
+        break;
+      }
+    }
+    else
+    {
+      fails++;
+    }
+    if ((uint32_t)(millis() - t0) >= SENSOR_RESET_TIMEOUT_MS)
+      break;
+    vTaskDelay(pdMS_TO_TICKS(1));
+  }
+  if (!done)
+  {
+    const I2cDiag d = s_i2cLast;
+    logFailBegin("Software reset tidak selesai: bit SW_RESET tidak kembali 0", "sensSoftReset");
+    LOG("[ERROR] Register=CTRL3_C Address=0x%02X write=0x%02X", (unsigned)LSM_CTRL3_C, (unsigned)cmd);
+    if (haveLast)
+      LOG("[ERROR] Actual=0x%02X setelah %lu poll / %lu ms (I2C gagal %lu kali)", (unsigned)last,
+          (unsigned long)polls, (unsigned long)(millis() - t0), (unsigned long)fails);
+    else
+      LOG("[ERROR] Actual=tidak terbaca selama %lu ms (%lu poll gagal)",
+          (unsigned long)(millis() - t0), (unsigned long)fails);
+    logI2cDiag(d);
+    return false;
+  }
+  LOG("[IMU] Software reset OK (CTRL3_C sebelum=0x%02X sesudah=0x%02X, %lu poll, %lu ms, I2C gagal %lu)",
+      (unsigned)before, (unsigned)last, (unsigned long)polls, (unsigned long)(millis() - t0), (unsigned long)fails);
   return true;
 }
 
 static bool sensConfigure()
 {
-  if (regWrite(LSM_CTRL3_C, 0x01) != HM_I2C_OK)
-    return false; // SW_RESET
-  vTaskDelay(pdMS_TO_TICKS(2));
-  bool done = false;
-  for (uint32_t i = 0; i < 50u && !done; i++)
-  { // NACK sesaat saat reset ditoleransi
-    if (regRead(LSM_CTRL3_C, s_i2cRx, 1) == HM_I2C_OK && (s_i2cRx[0] & 0x01) == 0)
-      done = true;
-    else
-      vTaskDelay(pdMS_TO_TICKS(1));
-  }
-  if (!done)
-    return false;
-
-  static const uint8_t cfg[][2] = {
-      {LSM_CTRL3_C, LSM_VAL_CTRL3_C},
-      {LSM_FIFO_CTRL5, LSM_VAL_FIFO_CTRL5_OFF},
-      {LSM_CTRL4_C, 0x00},  // DS3: XL_BW_SCAL_ODR=0 (bandwidth otomatis dari ODR); TR-C: LPF1_SEL_G=0
-      {LSM_CTRL5_C, 0x00},  // tanpa self-test, tanpa rounding output
-      {LSM_CTRL6_C, 0x00},  // XL_HM_MODE=0 -> accel high-performance
-      {LSM_CTRL7_G, 0x00},  // G_HM_MODE=0 -> gyro high-performance, HPF gyro mati
-      {LSM_CTRL8_XL, 0x00}, // LPF2/HPF accel mati
-      {LSM_FIFO_CTRL1, (uint8_t)(LSM_FTH_WORDS & 0xFFu)},
-      {LSM_FIFO_CTRL2, 0x00}, // FTH[11:8]=0, timer/pedometer tidak masuk FIFO
-      {LSM_FIFO_CTRL3, LSM_VAL_FIFO_CTRL3},
-      {LSM_FIFO_CTRL4, 0x00}, // data set 3 dan 4 tidak dipakai
-      {LSM_INT1_CTRL, LSM_VAL_INT1_CTRL},
-      {LSM_INT2_CTRL, 0x00},
-      {LSM_CTRL1_XL, LSM_VAL_CTRL1_XL},
-      {LSM_CTRL2_G, LSM_VAL_CTRL2_G},
-  };
-  for (uint32_t i = 0; i < sizeof(cfg) / sizeof(cfg[0]); i++)
+  const uint8_t mb = modelBit();
+  for (uint32_t i = 0; i < sizeof(kRegCfg) / sizeof(kRegCfg[0]); i++)
   {
-    if (!regWriteVerify(cfg[i][0], cfg[i][1]))
-      return false;
-  }
-  if (s_sens.model == HM_MODEL_LSM6DS3)
-  { // pastikan sumbu accel dan gyro aktif (default reset)
-    if (regRead(LSM_CTRL9_XL, s_i2cRx, 2) != HM_I2C_OK)
-      return false;
-    const uint8_t c9 = s_i2cRx[0], c10 = s_i2cRx[1];
-    if ((c9 & LSM_DS3_AXES_MASK) != LSM_DS3_AXES_MASK && !regWriteVerify(LSM_CTRL9_XL, (uint8_t)(c9 | LSM_DS3_AXES_MASK)))
-      return false;
-    if ((c10 & LSM_DS3_AXES_MASK) != LSM_DS3_AXES_MASK && !regWriteVerify(LSM_CTRL10_C, (uint8_t)(c10 | LSM_DS3_AXES_MASK)))
+    if ((kRegCfg[i].models & mb) == 0u)
+      continue;
+    if (!regWriteVerifyM(kRegCfg[i], "sensConfigure", false))
       return false;
   }
   return true;
 }
 
+static const RegCfg kFifoMode[2] = {
+    {LSM_FIFO_CTRL5, LSM_VAL_FIFO_CTRL5_OFF, 0x7F, 0x7F, HM_MDL_ALL, "FIFO_CTRL5"}, // bypass
+    {LSM_FIFO_CTRL5, LSM_VAL_FIFO_CTRL5_RUN, 0x7F, 0x7F, HM_MDL_ALL, "FIFO_CTRL5"}, // continuous 208 Hz
+};
+
 static bool fifoWriteMode(bool run)
 {
-  return regWriteVerify(LSM_FIFO_CTRL5, run ? LSM_VAL_FIFO_CTRL5_RUN : LSM_VAL_FIFO_CTRL5_OFF);
+  return regWriteVerifyM(kFifoMode[run ? 1 : 0], "fifoWriteMode", true);
 }
 
 static I2cSt fifoReadStatus(FifoStatus *st)
@@ -1045,33 +1755,121 @@ static I2cSt fifoReadSets(uint32_t sets)
   return HM_I2C_OK;
 }
 
+static bool vfyLookup(uint8_t reg, uint8_t *out)
+{
+  if (reg >= LSM_FIFO_CTRL1 && reg <= LSM_FIFO_CTRL5)
+  {
+    *out = s_vfyBuf[reg - LSM_FIFO_CTRL1];
+    return true;
+  }
+  if (reg >= LSM_INT1_CTRL && reg <= LSM_INT2_CTRL)
+  {
+    *out = s_vfyBuf[5u + (reg - LSM_INT1_CTRL)];
+    return true;
+  }
+  if (reg >= LSM_CTRL1_XL && reg <= LSM_CTRL10_C)
+  {
+    *out = s_vfyBuf[7u + (reg - LSM_CTRL1_XL)];
+    return true;
+  }
+  return false;
+}
+
+// Bandingkan seluruh register konfigurasi (dengan mask per model) terhadap tabel kRegCfg.
 static VerifyRes sensVerify(bool fifoRunning)
 {
-  if (regRead(LSM_CTRL1_XL, s_i2cRx, 3) != HM_I2C_OK)
+  memset(&s_vfy, 0, sizeof(s_vfy));
+  if (regRead(LSM_FIFO_CTRL1, s_i2cRx, 5) != HM_I2C_OK)
+  {
+    s_vfyDiag = s_i2cLast;
+    s_vfy.reg = LSM_FIFO_CTRL1;
+    s_vfy.name = "FIFO_CTRL1..FIFO_CTRL5";
     return VR_I2C;
-  if (s_i2cRx[0] != LSM_VAL_CTRL1_XL || s_i2cRx[1] != LSM_VAL_CTRL2_G || s_i2cRx[2] != LSM_VAL_CTRL3_C)
-    return VR_MISMATCH;
-  if (regRead(LSM_FIFO_CTRL3, s_i2cRx, 3) != HM_I2C_OK)
-    return VR_I2C; // FIFO_CTRL3..5
-  if (s_i2cRx[0] != LSM_VAL_FIFO_CTRL3 || s_i2cRx[1] != 0x00 ||
-      s_i2cRx[2] != (fifoRunning ? LSM_VAL_FIFO_CTRL5_RUN : LSM_VAL_FIFO_CTRL5_OFF))
-    return VR_MISMATCH;
-  if (regRead(LSM_INT1_CTRL, s_i2cRx, 1) != HM_I2C_OK)
+  }
+  memcpy(&s_vfyBuf[0], s_i2cRx, 5);
+  if (regRead(LSM_INT1_CTRL, s_i2cRx, 2) != HM_I2C_OK)
+  {
+    s_vfyDiag = s_i2cLast;
+    s_vfy.reg = LSM_INT1_CTRL;
+    s_vfy.name = "INT1_CTRL..INT2_CTRL";
     return VR_I2C;
-  if (s_i2cRx[0] != LSM_VAL_INT1_CTRL)
-    return VR_MISMATCH;
+  }
+  memcpy(&s_vfyBuf[5], s_i2cRx, 2);
+  if (regRead(LSM_CTRL1_XL, s_i2cRx, 10) != HM_I2C_OK)
+  {
+    s_vfyDiag = s_i2cLast;
+    s_vfy.reg = LSM_CTRL1_XL;
+    s_vfy.name = "CTRL1_XL..CTRL10_C";
+    return VR_I2C;
+  }
+  memcpy(&s_vfyBuf[7], s_i2cRx, 10);
+  const uint8_t mb = modelBit();
+  for (uint32_t i = 0; i < sizeof(kRegCfg) / sizeof(kRegCfg[0]); i++)
+  {
+    const RegCfg &c = kRegCfg[i];
+    if ((c.models & mb) == 0u)
+      continue;
+    uint8_t exp = c.val;
+    if (c.reg == LSM_FIFO_CTRL5)
+      exp = fifoRunning ? (uint8_t)LSM_VAL_FIFO_CTRL5_RUN : (uint8_t)LSM_VAL_FIFO_CTRL5_OFF;
+    uint8_t act = 0;
+    if (!vfyLookup(c.reg, &act))
+      continue;
+    const uint8_t m = cfgMask(c);
+    if (((act ^ exp) & m) != 0u)
+    {
+      s_vfy.reg = c.reg;
+      s_vfy.expected = exp;
+      s_vfy.actual = act;
+      s_vfy.mask = m;
+      s_vfy.name = c.name;
+      return VR_MISMATCH;
+    }
+  }
   return VR_OK;
 }
 
+static void logVerifyFail(const char *fn, VerifyRes v)
+{
+  if (v == VR_I2C)
+  {
+    logFailBegin("Verifikasi register gagal: I2C", fn);
+    LOG("[ERROR] Register=%s Address=0x%02X", s_vfy.name, (unsigned)s_vfy.reg);
+    logI2cDiag(s_vfyDiag);
+  }
+  else
+  {
+    logFailBegin("Verifikasi register gagal: nilai tidak sesuai", fn);
+    LOG("[ERROR] Register=%s", s_vfy.name);
+    LOG("[ERROR] Address=0x%02X", (unsigned)s_vfy.reg);
+    LOG("[ERROR] Expected=0x%02X Mask=0x%02X", (unsigned)s_vfy.expected, (unsigned)s_vfy.mask);
+    LOG("[ERROR] Actual=0x%02X", (unsigned)s_vfy.actual);
+  }
+}
+
+// Snapshot register untuk karakteristik Configuration (diisi juga saat inisialisasi gagal).
 static void sensReadRegs()
 {
   memset(s_sens.regs, 0, sizeof(s_sens.regs));
+  bool ok = true;
   if (regRead(LSM_CTRL1_XL, s_i2cRx, 10) == HM_I2C_OK)
     memcpy(&s_sens.regs[0], s_i2cRx, 10);
+  else
+    ok = false;
   if (regRead(LSM_FIFO_CTRL1, s_i2cRx, 5) == HM_I2C_OK)
     memcpy(&s_sens.regs[10], s_i2cRx, 5);
+  else
+    ok = false;
   if (regRead(LSM_INT1_CTRL, s_i2cRx, 1) == HM_I2C_OK)
     s_sens.regs[15] = s_i2cRx[0];
+  else
+    ok = false;
+  const uint8_t *g = s_sens.regs;
+  LOG("[REG] Snapshot%s 0x10..0x19: %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X",
+      ok ? "" : " (sebagian tidak terbaca = 00)", (unsigned)g[0], (unsigned)g[1], (unsigned)g[2], (unsigned)g[3],
+      (unsigned)g[4], (unsigned)g[5], (unsigned)g[6], (unsigned)g[7], (unsigned)g[8], (unsigned)g[9]);
+  LOG("[REG] Snapshot 0x06..0x0A: %02X %02X %02X %02X %02X  0x0D: %02X", (unsigned)g[10], (unsigned)g[11],
+      (unsigned)g[12], (unsigned)g[13], (unsigned)g[14], (unsigned)g[15]);
 }
 
 // ISR INT1: hanya menghitung dan membangunkan task acq. Waktu tepi dicap hardware oleh PPI.
@@ -1084,13 +1882,17 @@ static void int1Isr()
   portYIELD_FROM_ISR(woken);
 }
 
-static bool int1AndPpiSetup()
+// force = pasang ulang kanal PPI walaupun sudah pernah dipasang (dipakai setelah SoftDevice aktif).
+static bool int1AndPpiSetup(bool force)
 {
   const int mask = attachInterrupt(PIN_IMU_INT1, int1Isr, RISING);
   if (mask == 0)
+  {
+    logFailBegin("attachInterrupt(INT1) gagal: tidak ada kanal GPIOTE", "int1AndPpiSetup");
     return false;
+  }
   const int ch = __builtin_ctz((unsigned)mask);
-  if (s_ppiDone && ch == s_gpioteCh)
+  if (!force && s_ppiDone && ch == s_gpioteCh)
     return true;
   const uint32_t eep = (uint32_t)&NRF_GPIOTE->EVENTS_IN[ch];
   const uint32_t tep = (uint32_t)&HM_TMR->TASKS_CAPTURE[HM_TMR_CC_INT1];
@@ -1102,13 +1904,19 @@ static bool int1AndPpiSetup()
   }
   else
   { // setelah SoftDevice aktif: lewat API SoftDevice
-    if (sd_ppi_channel_assign(PPI_CH_INT1, (const volatile void *)eep, (const volatile void *)tep) != NRF_SUCCESS)
+    const uint32_t e1 = sd_ppi_channel_assign(PPI_CH_INT1, (const volatile void *)eep, (const volatile void *)tep);
+    const uint32_t e2 = (e1 == NRF_SUCCESS) ? sd_ppi_channel_enable_set(1UL << PPI_CH_INT1) : e1;
+    if (e1 != NRF_SUCCESS || e2 != NRF_SUCCESS)
+    {
+      logFailBegin("PPI INT1 -> TIMER3 gagal dipasang lewat SoftDevice", "int1AndPpiSetup");
+      LOG("[ERROR] sd_ppi_channel_assign=0x%08lX sd_ppi_channel_enable_set=0x%08lX", (unsigned long)e1, (unsigned long)e2);
       return false;
-    if (sd_ppi_channel_enable_set(1UL << PPI_CH_INT1) != NRF_SUCCESS)
-      return false;
+    }
   }
   s_gpioteCh = (int8_t)ch;
   s_ppiDone = true;
+  LOG("[INT1] P0.%u -> GPIOTE ch %d -> PPI ch %u -> TIMER3 CAPTURE[%u] (%s)", (unsigned)PIN_IMU_INT1, ch,
+      (unsigned)PPI_CH_INT1, (unsigned)HM_TMR_CC_INT1, g_sdEnabled ? "lewat SoftDevice" : "register langsung");
   return true;
 }
 
@@ -1125,8 +1933,14 @@ static bool fifoSelfTest()
   const uint32_t t0 = millis();
   while (g_int1Count == cnt0 && (uint32_t)(millis() - t0) < INT1_SELFTEST_MS)
     vTaskDelay(1);
+  const uint32_t edgeMs = millis() - t0;
   const bool edge = (g_int1Count != cnt0);
-  const bool capOk = (HM_TMR->CC[HM_TMR_CC_INT1] != cap0);
+  const uint32_t cap1 = HM_TMR->CC[HM_TMR_CC_INT1];
+  const bool capOk = (cap1 != cap0);
+  FifoStatus s0;
+  memset(&s0, 0, sizeof(s0));
+  const I2cSt rs0 = fifoReadStatus(&s0);
+  const uint32_t pinLevel = nrf_gpio_pin_read(PIN_IMU_INT1);
 
   // Burst: bila alamat kembali ke 0x3E setelah 0x3F, membaca 12 byte mengonsumsi 6 word.
   // Tanpa rollover, hanya 1 word yang terkonsumsi. Set baru (6 word) bisa masuk di antaranya.
@@ -1164,71 +1978,135 @@ static bool fifoSelfTest()
   if (!edge)
   {
     devFlagSet(HM_DF_INT1_NO_EDGE);
+    logFailBegin("INT1 watermark tidak muncul", "fifoSelfTest");
+    LOG("[ERROR] Tidak ada tepi naik di P0.%u dalam %u ms (watermark %u word), level pin=%lu",
+        (unsigned)PIN_IMU_INT1, (unsigned)INT1_SELFTEST_MS, (unsigned)LSM_FTH_WORDS, (unsigned long)pinLevel);
+    if (rs0 == HM_I2C_OK)
+      LOG("[ERROR] FIFO saat itu: %u word, overrun=%u", (unsigned)s0.words, (unsigned)s0.overrun);
+    else
+      LOG("[ERROR] FIFO_STATUS tidak terbaca: %s", i2cStName(rs0));
     return false;
   }
   if (!capOk)
   {
     devFlagSet(HM_DF_PPI_CAPTURE_FAIL);
+    uint32_t chen = 0;
+    if (g_sdEnabled)
+      (void)sd_ppi_channel_enable_get(&chen);
+    else
+      chen = NRF_PPI->CHEN;
+    logFailBegin("Tepi INT1 terdeteksi tetapi TIMER3 CAPTURE[1] tidak berubah (PPI)", "fifoSelfTest");
+    LOG("[ERROR] CC[1] sebelum=0x%08lX sesudah=0x%08lX, PPI CHEN=0x%08lX (kanal %u)", (unsigned long)cap0,
+        (unsigned long)cap1, (unsigned long)chen, (unsigned)PPI_CH_INT1);
     return false;
   }
   if (!s_sens.burst)
     devFlagSet(HM_DF_FIFO_WORD_READ);
+  LOG("[FIFO] Configuration OK (watermark %u set, mode baca=%s, %u word saat uji)", (unsigned)FIFO_WM_SETS,
+      s_sens.burst ? "burst" : "per word", (unsigned)s0.words);
+  LOG("[INT1] Watermark interrupt OK (tepi pertama %lu ms setelah FIFO continuous, capture TIMER3 OK)",
+      (unsigned long)edgeMs);
   return true;
 }
 
-// Langkah 1-8 urutan inisialisasi: daya, I2C, alamat, WHO_AM_I, model, konfigurasi + readback,
-// FIFO dan interrupt (beserta uji INT1/PPI/burst).
-static bool sensorInitAll(bool powerCycle)
+// Satu percobaan langkah 1-8: daya, I2C, alamat, WHO_AM_I, model, software reset,
+// konfigurasi + readback, FIFO dan interrupt (beserta uji INT1/PPI/burst), verifikasi akhir.
+static bool sensorInitOnce(bool powerCycle)
 {
   g_sensorOk = false;
   memset(&s_sens, 0, sizeof(s_sens));
+
+  s_initStage = IS_PINMAP;
   if (g_ADigitalPinMap[PIN_IMU_INT1] != 22u || g_ADigitalPinMap[PIN_EXT_VCC_ENABLE] != 13u)
   {
     devFlagSet(HM_DF_PIN_MAP_MISMATCH); // board yang dipilih bukan variant identitas
+    logFailBegin("Pemetaan pin bukan identitas: pilih board Nordic nRF52840 DK (pca10056)", "sensorInitOnce");
+    LOG("[ERROR] g_ADigitalPinMap[%u]=%lu g_ADigitalPinMap[%u]=%lu", (unsigned)PIN_IMU_INT1,
+        (unsigned long)g_ADigitalPinMap[PIN_IMU_INT1], (unsigned)PIN_EXT_VCC_ENABLE,
+        (unsigned long)g_ADigitalPinMap[PIN_EXT_VCC_ENABLE]);
     return false;
   }
   pinMode(PIN_IMU_INT1, INPUT_PULLDOWN);
 
   // 1) Daya sensor
+  s_initStage = IS_POWER;
 #if USE_EXT_VCC_ENABLE
   pinMode(PIN_EXT_VCC_ENABLE, OUTPUT);
   if (powerCycle)
   {
     twimDisable(); // SDA/SCL tanpa pull agar sensor tidak tertenagai lewat pin I2C
     extVccSet(false);
+    LOG("[POWER] EXT_VCC_ENABLE = %s (power-cycle %u ms)",
+        nrf_gpio_pin_out_read(PIN_EXT_VCC_ENABLE) ? "HIGH" : "LOW", (unsigned)EXT_VCC_OFF_MS);
     vTaskDelay(pdMS_TO_TICKS(EXT_VCC_OFF_MS));
   }
   extVccSet(true);
+  LOG("[POWER] EXT_VCC_ENABLE = %s", nrf_gpio_pin_out_read(PIN_EXT_VCC_ENABLE) ? "HIGH" : "LOW");
 #else
   (void)powerCycle;
+  LOG("[POWER] EXT_VCC_ENABLE tidak dipakai (USE_EXT_VCC_ENABLE = 0)");
 #endif
   vTaskDelay(pdMS_TO_TICKS(SENSOR_BOOT_MS));
 
   // 2-3) I2C 390 kHz lalu cek alamat 0x6A / 0x6B; fallback 100 kHz
-  bool found = false;
+  s_initStage = IS_I2C;
   twimEnable(TWIM_FREQ_390K);
-  if (sensFind() && i2cStress())
+  LOG("[I2C] Bus initialized (TWIM1, pull-up internal aktif)");
+  LOG("[I2C] SDA=%lu SCL=%lu", pselPin(HM_TWIM->PSEL.SDA), pselPin(HM_TWIM->PSEL.SCL));
+  LOG("[I2C] Clock=%lu (FREQUENCY=0x%08lX)", (unsigned long)twimFreqHz(HM_TWIM->FREQUENCY),
+      (unsigned long)HM_TWIM->FREQUENCY);
+  bool found = false;
+  s_initStage = IS_FIND;
+  if (sensFind(SENSOR_FIND_TIMEOUT_MS))
   {
-    s_sens.i2cKhz = 390;
-    found = true;
-  }
-  else
-  {
-    twimEnable(TWIM_FREQUENCY_FREQUENCY_K100);
-    if (sensFind() && i2cStress())
+    s_initStage = IS_STRESS;
+    if (i2cStress())
     {
-      s_sens.i2cKhz = 100;
+      s_sens.i2cKhz = 390;
       found = true;
-      devFlagSet(HM_DF_I2C_100K_FALLBACK);
+    }
+  }
+  if (!found)
+  {
+    LOG("[WARN] I2C 390 kHz gagal; mencoba 100 kHz");
+    twimEnable(TWIM_FREQUENCY_FREQUENCY_K100);
+    LOG("[I2C] Clock=%lu (FREQUENCY=0x%08lX)", (unsigned long)twimFreqHz(HM_TWIM->FREQUENCY),
+        (unsigned long)HM_TWIM->FREQUENCY);
+    s_initStage = IS_FIND;
+    if (sensFind(SENSOR_FIND_RETRY_MS))
+    {
+      s_initStage = IS_STRESS;
+      if (i2cStress())
+      {
+        s_sens.i2cKhz = 100;
+        found = true;
+        devFlagSet(HM_DF_I2C_100K_FALLBACK);
+      }
     }
   }
   if (!found)
   {
     devFlagSet(HM_DF_SENSOR_NOT_FOUND);
+    if (s_initStage == IS_FIND)
+    {
+      logFailBegin("Sensor tidak menjawab di 0x6A maupun 0x6B", "sensFind");
+      LOG("[ERROR] Hasil terakhir di 0x6A:");
+      logI2cDiag(s_findDiag[0]);
+      LOG("[ERROR] Hasil terakhir di 0x6B:");
+      logI2cDiag(s_findDiag[1]);
+    }
+    else
+    {
+      logFailBegin("Bus I2C tidak stabil: uji 16x WHO_AM_I gagal pada 390 kHz dan 100 kHz", "i2cStress");
+      logI2cDiag(s_stressDiag);
+    }
     return false;
   }
+  LOG("[IMU] Address=0x%02X", (unsigned)s_sens.addr);
+  LOG("[IMU] WHO_AM_I=0x%02X", (unsigned)s_sens.whoami);
 
   // 4-5) WHO_AM_I -> model. Alamat I2C bukan nilai WHO_AM_I.
+  s_initStage = IS_MODEL;
   if (s_sens.whoami == 0x69)
   {
     s_sens.model = HM_MODEL_LSM6DS3;
@@ -1242,10 +2120,22 @@ static bool sensorInitAll(bool powerCycle)
   else
   {
     devFlagSet(HM_DF_SENSOR_UNKNOWN_ID);
+    logFailBegin("WHO_AM_I tidak dikenal", "sensorInitOnce");
+    LOG("[ERROR] WHO_AM_I=0x%02X (diterima: 0x69 LSM6DS3, 0x6A LSM6DS3TR-C)", (unsigned)s_sens.whoami);
+    return false;
+  }
+  LOG("[IMU] Model=%s", modelName(s_sens.model));
+
+  // 6) Software reset ke nilai default
+  s_initStage = IS_RESET;
+  if (!sensSoftReset())
+  {
+    devFlagSet(HM_DF_SENSOR_CONFIG_FAIL);
     return false;
   }
 
-  // 6-7) Konfigurasi + readback
+  // 7) Konfigurasi + readback
+  s_initStage = IS_CONFIG;
   if (!sensConfigure())
   {
     devFlagSet(HM_DF_SENSOR_CONFIG_FAIL);
@@ -1253,24 +2143,76 @@ static bool sensorInitAll(bool powerCycle)
   }
 
   // 8) FIFO dan interrupt
-  if (!int1AndPpiSetup())
+  s_initStage = IS_INT1;
+  if (!int1AndPpiSetup(false))
   {
     devFlagSet(HM_DF_PPI_CAPTURE_FAIL);
     return false;
   }
+  s_initStage = IS_FIFO;
   if (!fifoSelfTest())
     return false;
-  if (sensVerify(false) != VR_OK)
+  s_initStage = IS_VERIFY;
+  const VerifyRes v = sensVerify(false);
+  if (v != VR_OK)
   {
     devFlagSet(HM_DF_SENSOR_CONFIG_FAIL);
+    logVerifyFail("sensVerify", v);
     return false;
   }
 
   sensReadRegs();
+#if DEBUG_MODE
+  const uint8_t c1 = s_sens.regs[0], c2 = s_sens.regs[1], c3 = s_sens.regs[2]; // nilai dari readback
+  static const uint8_t fsXl[4] = {2, 16, 4, 8};
+  static const uint16_t fsG[4] = {250, 500, 1000, 2000};
+  LOG("[IMU] Aktif (readback): accel %lu Hz +-%u g, gyro %lu Hz %u dps, BDU=%u IF_INC=%u, I2C %u kHz",
+      (unsigned long)odrHz((uint8_t)(c1 >> 4)), (unsigned)fsXl[(c1 >> 2) & 3u], (unsigned long)odrHz((uint8_t)(c2 >> 4)),
+      (unsigned)((c2 & 0x02u) ? 125u : fsG[(c2 >> 2) & 3u]), (unsigned)((c3 >> 6) & 1u), (unsigned)((c3 >> 2) & 1u),
+      (unsigned)s_sens.i2cKhz);
+#endif
   g_sensorReadyAtMs = millis() + SENSOR_SETTLE_MS;
   s_verifyI2cFails = 0;
   g_sensorOk = true;
   return true;
+}
+
+// Inisialisasi dengan percobaan terbatas. Di antara percobaan: pemulihan bus dan power-cycle VCC.
+// Hanya dipanggil saat akuisisi tidak aktif (boot, setelah BLE, RESET_SESSION, pemulihan idle).
+static bool sensorInitAll(bool powerCycle)
+{
+  bool pc = powerCycle;
+  for (uint32_t attempt = 1; attempt <= SENSOR_INIT_ATTEMPTS; attempt++)
+  {
+    LOG("[IMU] Inisialisasi sensor: percobaan %lu/%u, power-cycle=%s", (unsigned long)attempt,
+        (unsigned)SENSOR_INIT_ATTEMPTS, pc ? "ya" : "tidak");
+    if (sensorInitOnce(pc))
+    {
+      if (attempt > 1u)
+      {
+        devFlagSet(HM_DF_SENSOR_REINIT);
+        LOG("[WARN] Sensor siap pada percobaan %lu/%u; flag perangkat dari percobaan sebelumnya tetap tercatat",
+            (unsigned long)attempt, (unsigned)SENSOR_INIT_ATTEMPTS);
+      }
+      return true;
+    }
+    if (s_sens.addr != 0u)
+      sensReadRegs(); // snapshot untuk Configuration dan log
+    LOG("[ERROR] Percobaan %lu/%u gagal pada tahap %s (device flags=0x%08lX)", (unsigned long)attempt,
+        (unsigned)SENSOR_INIT_ATTEMPTS, stageName(s_initStage), (unsigned long)g_devFlags);
+    if (s_initStage == IS_PINMAP)
+      break; // salah pilih board: percobaan ulang tidak membantu
+    if (attempt < SENSOR_INIT_ATTEMPTS)
+    {
+      logErrEnd();
+      i2cBusRecover();
+      pc = (USE_EXT_VCC_ENABLE != 0);
+      vTaskDelay(pdMS_TO_TICKS(20));
+    }
+  }
+  LOG("[ERROR] Sensor TIDAK siap. Perbaiki penyebab di atas lalu kirim RESET_SESSION untuk mencoba lagi.");
+  logErrEnd();
+  return false;
 }
 
 // ============================================================================
@@ -1293,6 +2235,8 @@ static void hfxoService()
   if (!s_hfReqPending)
   {
     s_hfReqPending = true;
+    LOG("[CLK] HFXO tidak berjalan (mis. USB dicabut); request ulang, akuisisi %s",
+        (s_phase != ACQ_PH_IDLE) ? "aktif -> flag HFCLK_NOT_XTAL" : "tidak aktif");
     if (s_phase != ACQ_PH_IDLE)
     {
       if (g_acq.hfclkLost < 0xFFFFu)
@@ -1568,6 +2512,19 @@ static void acqFinish(uint8_t reason, uint32_t flags, uint32_t knownFifoLeft)
 
 static void acqFault(uint8_t reason, uint32_t flags, bool sensorLevel)
 {
+  s_initStage = IS_RUNTIME;
+  if (logErrActive())
+    LOG("[ERROR] Akuisisi/sensor fault (acqFault)"); // lanjutkan blok pemanggil
+  else
+    logFailBegin("Akuisisi/sensor fault", "acqFault");
+  LOG("[ERROR] StopReason=%u SessionFlags=0x%08lX SensorLevel=%u Phase=%u Records=%lu",
+      (unsigned)reason, (unsigned long)(g_acq.flags | flags), (unsigned)sensorLevel, (unsigned)s_phase,
+      (unsigned long)g_acq.recordsStored);
+  if (reason == HM_STOP_I2C_ERROR)
+    logI2cDiag(s_i2cLast);
+  if (sensorLevel)
+    LOG("[ERROR] Sensor ditandai tidak siap; inisialisasi ulang otomatis setelah akuisisi berhenti");
+  logErrEnd();
   if (s_phase == ACQ_PH_WAIT_FIRST)
   {
     acqAbortStart((reason == HM_STOP_TIMEBASE_FAULT) ? HM_RES_TIMEBASE_FAULT : HM_RES_SENSOR_ERROR);
@@ -1758,6 +2715,8 @@ static void acqStart()
   s_lastCap = HM_TMR->CC[HM_TMR_CC_INT1];
   if (!fifoWriteMode(true))
   { // FIFO lama sudah kosong (bypass); mulai continuous
+    LOG("[ERROR] START gagal: FIFO_CTRL5 tidak dapat diubah ke continuous");
+    logErrEnd();
     acqNoteI2cError();
     g_acq.active = false;
     postEvt(AE_START_RESULT, HM_RES_SENSOR_ERROR, g_acq.sessionId);
@@ -1818,29 +2777,64 @@ static void periodicVerify()
     s_verifyI2cFails = 0;
     return;
   }
+  s_initStage = IS_RUNTIME;
   if (v == VR_I2C)
   {
     acqNoteI2cError();
     if (++s_verifyI2cFails < 3u)
+    {
+      LOG("[WARN] Verifikasi periodik: I2C gagal (%lu/3) pada %s: %s", (unsigned long)s_verifyI2cFails,
+          s_vfy.name, i2cStName(s_vfyDiag.status));
       return;
+    }
+    logVerifyFail("periodicVerify", v);
     acqFault(HM_STOP_I2C_ERROR, HM_SF_I2C_ERROR | HM_SF_LOSS_UNMEASURED, true);
     return;
   }
+  logVerifyFail("periodicVerify", v);
+  LOG("[ERROR] Register sensor berubah saat runtime: kemungkinan sensor reset/brownout (mis. P0.13 = LED_BUILTIN ditarik LOW)");
   devFlagSet(HM_DF_SENSOR_CONFIG_LOST); // register berubah: sensor kemungkinan reset/brownout
   acqFault(HM_STOP_SENSOR_RESET, HM_SF_SENSOR_RESET | HM_SF_LOSS_UNMEASURED, true);
 }
 
 // Verifikasi setelah Bluefruit.begin(): bond_init() dapat menulis flash, dan modul flash core
 // menyalakan LED_BUILTIN (= P0.13 di variant pca10056) selama penulisan sehingga VCC sensor bisa padam.
+// Selain register, kanal PPI dipasang ulang lewat API SoftDevice lalu INT1 + capture TIMER3 diuji
+// ulang dengan data FIFO nyata, karena kanal awal dipasang sebelum SoftDevice aktif.
 static void postBleVerify()
 {
   if (!g_sensorOk)
+  {
+    LOG("[IMU] Post-BLE verification dilewati: sensor belum siap");
     return;
-  if (sensVerify(false) == VR_OK)
-    return;
+  }
+  s_initStage = IS_POSTBLE;
+  const VerifyRes v = sensVerify(false);
+  if (v == VR_OK)
+  {
+    if (int1AndPpiSetup(true) && fifoSelfTest())
+    {
+      const VerifyRes v2 = sensVerify(false);
+      if (v2 == VR_OK)
+      {
+        sensReadRegs();
+        LOG("[IMU] Post-BLE verification OK");
+        return;
+      }
+      logVerifyFail("postBleVerify", v2);
+    }
+  }
+  else
+  {
+    logVerifyFail("postBleVerify", v);
+  }
+  LOG("[ERROR] Post-BLE verification gagal; sensor dikonfigurasi ulang");
+  logErrEnd();
   devFlagSet(HM_DF_POST_BLE_RECONFIG);
+  g_sensorOk = false;
   vTaskDelay(pdMS_TO_TICKS(50));
-  (void)sensorInitAll(false);
+  if (sensorInitAll(false))
+    LOG("[IMU] Post-BLE verification OK (setelah konfigurasi ulang)");
 }
 
 static void acqTask(void *arg)
@@ -1870,10 +2864,15 @@ static void acqTask(void *arg)
       bool ok = false;
       if (s_phase == ACQ_PH_IDLE)
       {
+        LOG("[IMU] Inisialisasi ulang diminta (RESET_SESSION dari state ERROR), power-cycle VCC");
         ok = sensorInitAll(true);
         devFlagSet(HM_DF_SENSOR_REINIT);
         s_recoverPending = false;
         s_lastVerifyMs = millis();
+      }
+      else
+      {
+        LOG("[WARN] Inisialisasi ulang ditolak: akuisisi masih aktif");
       }
       postEvt(AE_REINIT_DONE, ok ? 1 : 0, 0);
     }
@@ -1903,6 +2902,7 @@ static void acqTask(void *arg)
     if (s_recoverPending && s_phase == ACQ_PH_IDLE)
     {
       s_recoverPending = false;
+      LOG("[IMU] Pemulihan otomatis sensor (akuisisi sudah berhenti), power-cycle VCC");
       const bool ok = sensorInitAll(true);
       devFlagSet(HM_DF_SENSOR_REINIT);
       s_lastVerifyMs = millis();
@@ -2040,6 +3040,7 @@ static bool bleInit()
 {
   Bluefruit.configPrphBandwidth(BANDWIDTH_MAX); // MTU 247, event length 100, antrean HVN 3
   Bluefruit.autoConnLed(false);                 // LED koneksi (P0.14) tidak dipakai
+  s_bleStep = "Bluefruit.begin";
   if (!Bluefruit.begin(1, 0))
     return false;
   g_sdEnabled = true;
@@ -2049,6 +3050,7 @@ static bool bleInit()
   Bluefruit.setEventCallback(bleEventCb);
   Bluefruit.Periph.setConnInterval(BLE_CONN_MIN_INTERVAL, BLE_CONN_MAX_INTERVAL);
 
+  s_bleStep = "service";
   if (g_svc.begin() != ERROR_NONE)
     return false;
 
@@ -2056,6 +3058,7 @@ static bool bleInit()
   g_chrData.setPermission(SECMODE_OPEN, SECMODE_NO_ACCESS);
   g_chrData.setMaxLen(HM_DATA_MAX_PAYLOAD);
   g_chrData.setCccdWriteCallback(onCccdWrite, false);
+  s_bleStep = "Data characteristic";
   if (g_chrData.begin() != ERROR_NONE)
     return false;
 
@@ -2063,6 +3066,7 @@ static bool bleInit()
   g_chrControl.setPermission(SECMODE_NO_ACCESS, SECMODE_OPEN);
   g_chrControl.setMaxLen(CMD_MAX_LEN);
   g_chrControl.setWriteCallback(onControlWrite, false);
+  s_bleStep = "Control characteristic";
   if (g_chrControl.begin() != ERROR_NONE)
     return false;
 
@@ -2070,12 +3074,14 @@ static bool bleInit()
   g_chrStatus.setPermission(SECMODE_OPEN, SECMODE_NO_ACCESS);
   g_chrStatus.setFixedLen(sizeof(StatusMsg));
   g_chrStatus.setCccdWriteCallback(onCccdWrite, false);
+  s_bleStep = "Status characteristic";
   if (g_chrStatus.begin() != ERROR_NONE)
     return false;
 
   g_chrConfig.setProperties(CHR_PROPS_READ);
   g_chrConfig.setPermission(SECMODE_OPEN, SECMODE_NO_ACCESS);
   g_chrConfig.setFixedLen(sizeof(ConfigMsg));
+  s_bleStep = "Configuration characteristic";
   if (g_chrConfig.begin() != ERROR_NONE)
     return false;
 
@@ -2083,6 +3089,7 @@ static bool bleInit()
   g_chrSummary.setPermission(SECMODE_OPEN, SECMODE_NO_ACCESS);
   g_chrSummary.setFixedLen(sizeof(SummaryMsg));
   g_chrSummary.setCccdWriteCallback(onCccdWrite, false);
+  s_bleStep = "Summary characteristic";
   if (g_chrSummary.begin() != ERROR_NONE)
     return false;
 
@@ -2514,7 +3521,7 @@ static void handleLinkChanges(uint32_t nowMs)
         s_tx.disconnects++;
       s_tx.flags |= HM_SF_BLE_DISCONNECTED;
     }
-    DBG("[BLE] putus, reason=0x%02X\r\n", (unsigned)g_lastDiscReason);
+    LOG("[BLE] putus, reason=0x%02X", (unsigned)g_lastDiscReason);
   }
   const uint32_t cc = g_connectCount;
   if (cc != s_seenConnect)
@@ -2525,7 +3532,7 @@ static void handleLinkChanges(uint32_t nowMs)
     s_linkNextMs = nowMs + 100u;
     s_lastMtuLogged = 0;
     s_pendStateChange = true;
-    DBG("[BLE] terhubung, interval=%u x1.25ms\r\n", (unsigned)g_connInterval);
+    LOG("[BLE] terhubung, interval=%u x1.25ms", (unsigned)g_connInterval);
   }
   const uint16_t h = g_connHandle;
   s_linkUp = (h != BLE_CONN_HANDLE_INVALID);
@@ -2610,7 +3617,7 @@ static void finishCommand(uint8_t cmd, uint8_t result)
   s_cmdCounter++;
   s_pendCmdResp = true;
   s_cmdBusy = HM_CMD_NONE;
-  DBG("[CMD] cmd=%u result=%u\r\n", (unsigned)cmd, (unsigned)result);
+  LOG("[CMD] cmd=%u result=%u", (unsigned)cmd, (unsigned)result);
 }
 
 static bool cmdEquals(const uint8_t *d, uint16_t len, const char *s)
@@ -2702,6 +3709,11 @@ static void cmdReset()
   }
   if (!g_sensorOk)
   { // dari state ERROR: coba inisialisasi ulang sensor
+    if (g_acqTask == nullptr)
+    {
+      finishCommand(HM_CMD_RESET_SESSION, HM_RES_SENSOR_ERROR);
+      return;
+    }
     s_cmdBusy = HM_CMD_RESET_SESSION;
     (void)xTaskNotify(g_acqTask, NB_REQ_REINIT, eSetBits);
     return;
@@ -2752,7 +3764,7 @@ static void handleAcqEvents(uint32_t nowMs)
         buildSummary(false);
         writeSummaryValue(nowMs);
         finishCommand(HM_CMD_START, e.code);
-        DBG("[SES] start id=0x%08lX hasil=%u\r\n", (unsigned long)g_acq.sessionId, (unsigned)e.code);
+        LOG("[SES] start id=0x%08lX hasil=%u", (unsigned long)g_acq.sessionId, (unsigned)e.code);
       }
       break;
     case AE_SESSION_ENDED:
@@ -2766,7 +3778,7 @@ static void handleAcqEvents(uint32_t nowMs)
           finishCommand(HM_CMD_STOP, HM_RES_OK);
         else
           s_pendStateChange = true;
-        DBG("[SES] berhenti reason=%u record=%lu flags=0x%08lX\r\n", (unsigned)e.code,
+        LOG("[SES] berhenti reason=%u record=%lu flags=0x%08lX", (unsigned)e.code,
             (unsigned long)g_acq.recordsStored, (unsigned long)g_acq.flags);
       }
       break;
@@ -2775,14 +3787,20 @@ static void handleAcqEvents(uint32_t nowMs)
       if (s_cmdBusy == HM_CMD_RESET_SESSION)
         finishCommand(HM_CMD_RESET_SESSION, e.code ? HM_RES_OK : HM_RES_SENSOR_ERROR);
       s_pendStateChange = true;
-      DBG("[SENS] init ulang %s\r\n", e.code ? "OK" : "GAGAL");
+      LOG("[SENS] init ulang %s, device flags=0x%08lX", e.code ? "OK" : "GAGAL", (unsigned long)g_devFlags);
+      if (e.code && g_sensorOk && g_bleOk)
+        LOG("[SYSTEM] READY (setelah inisialisasi ulang)");
+      else if (!e.code)
+        LOG("[SYSTEM] NOT READY: sensor gagal diinisialisasi ulang (lihat [ERROR] di atas)");
       break;
     case AE_SENSOR_STATE:
       if (e.code)
         publishConfig();
       s_pendStateChange = true;
-      DBG("[SENS] status sensor=%u info=%lu flags=0x%08lX\r\n", (unsigned)e.code, (unsigned long)e.arg,
+      LOG("[SENS] status sensor=%u info=%lu flags=0x%08lX", (unsigned)e.code, (unsigned long)e.arg,
           (unsigned long)g_devFlags);
+      if (e.code && g_sensorOk && g_bleOk)
+        LOG("[SYSTEM] READY (setelah pemulihan otomatis sensor)");
       break;
     default:
       publishConfig();
@@ -2805,7 +3823,7 @@ static void sessionProgress(uint32_t nowMs)
   writeSummaryValue(nowMs);
   s_pendSummaryFinal = true;
   s_pendStateChange = true;
-  DBG("[SES] selesai id=0x%08lX record=%lu acked=%lu flags=0x%08lX stop=%u\r\n",
+  LOG("[SES] selesai id=0x%08lX record=%lu acked=%lu flags=0x%08lX stop=%u",
       (unsigned long)g_acq.sessionId, (unsigned long)g_acq.recordsStored, (unsigned long)s_tx.acked,
       (unsigned long)(g_acq.flags | s_tx.flags), (unsigned)g_acq.stopReason);
 }
@@ -2815,7 +3833,7 @@ static void stateWatch()
   const uint8_t st = deriveState();
   if (st != s_lastReportedState)
   {
-    DBG("[STATE] %u -> %u\r\n", (unsigned)s_lastReportedState, (unsigned)st);
+    LOG("[STATE] %u -> %u", (unsigned)s_lastReportedState, (unsigned)st);
     s_lastReportedState = st;
     s_pendStateChange = true;
   }
@@ -2827,15 +3845,19 @@ static void debugService(uint32_t nowMs)
   if (s_linkUp && g_mtu != s_lastMtuLogged)
   {
     s_lastMtuLogged = g_mtu;
-    DBG("[BLE] MTU=%u record/notif=%u\r\n", (unsigned)g_mtu, (unsigned)rpnForMtu(g_mtu));
+    LOG("[BLE] MTU=%u record/notif=%u", (unsigned)g_mtu, (unsigned)rpnForMtu(g_mtu));
   }
   if ((uint32_t)(nowMs - s_lastDebugMs) >= 5000u)
   {
     s_lastDebugMs = nowMs;
-    DBG("[STAT] st=%u rec=%lu sub=%lu ack=%lu ring=%lu rate_mHz=%lu sflags=0x%08lX dflags=0x%08lX\r\n",
+    LOG("[STAT] st=%u rec=%lu sub=%lu ack=%lu ring=%lu rate_mHz=%lu sflags=0x%08lX dflags=0x%08lX",
         (unsigned)deriveState(), (unsigned long)g_acq.recordsStored, (unsigned long)s_tx.submittedUnique,
         (unsigned long)s_tx.acked, (unsigned long)(g_ringHead - g_ringAcked), (unsigned long)g_acq.rateMilliHz,
         (unsigned long)(g_acq.flags | s_tx.flags), (unsigned long)g_devFlags);
+    LOG("[STAT] sensor=%u int1=%lu i2c_recover=%lu stack_free acq=%lu loop=%lu word",
+        (unsigned)g_sensorOk, (unsigned long)g_int1Count, (unsigned long)s_i2cRecoveries,
+        (unsigned long)((g_acqTask != nullptr) ? uxTaskGetStackHighWaterMark(g_acqTask) : 0u),
+        (unsigned long)uxTaskGetStackHighWaterMark(nullptr));
   }
 #else
   (void)nowMs;
@@ -2866,16 +3888,19 @@ static bool waitLfxo(uint32_t timeoutMs)
   return true;
 }
 
+// Menunggu event dari task acq sambil tetap mengirim log ke Serial bila port terbuka.
 static bool waitAcqEvent(uint8_t type, uint32_t timeoutMs)
 {
   const uint32_t t0 = millis();
   for (;;)
   {
+    logService();
     const uint32_t el = millis() - t0;
     if (el >= timeoutMs)
       return false;
     AcqEvt e;
-    if (xQueueReceive(g_qAcqEvt, &e, pdMS_TO_TICKS(timeoutMs - el)) == pdTRUE && e.type == type)
+    const uint32_t w = hmMinU32(timeoutMs - el, 20u);
+    if (xQueueReceive(g_qAcqEvt, &e, pdMS_TO_TICKS(w)) == pdTRUE && e.type == type)
       return true;
   }
 }
@@ -2912,32 +3937,56 @@ void setup()
 #if DEBUG_MODE
   Serial.begin(115200); // tidak menunggu port dibuka: tetap jalan dengan baterai
 #endif
+  LOG("[SYSTEM] %s fw %u.%u.%u protokol %u, build %s %s", BLE_DEVICE_NAME, (unsigned)FW_VERSION_MAJOR,
+      (unsigned)FW_VERSION_MINOR, (unsigned)FW_VERSION_PATCH, (unsigned)PROTO_VERSION, __DATE__, __TIME__);
+  LOG("[SYSTEM] RESETREAS=0x%08lX; kolom pertama log = millis() sejak boot", (unsigned long)readResetReason());
   g_semLoop = xSemaphoreCreateBinary();
   g_qCmd = xQueueCreate(4, sizeof(CmdMsg));
   g_qAcqEvt = xQueueCreate(16, sizeof(AcqEvt));
   timerStart();
-  (void)xTaskCreate(acqTask, "acq", ACQ_STACK_WORDS, NULL, TASK_PRIO_NORMAL, &g_acqTask);
+  if (xTaskCreate(acqTask, "acq", ACQ_STACK_WORDS, NULL, TASK_PRIO_NORMAL, &g_acqTask) != pdPASS)
+  {
+    g_acqTask = nullptr;
+    logErrBegin();
+    LOG("[ERROR] Task acq gagal dibuat (stack %u word); sensor tidak diinisialisasi", (unsigned)ACQ_STACK_WORDS);
+    logErrEnd();
+  }
 
   // Langkah 1-8: sensor, di task acq (satu-satunya pemilik I2C)
-  (void)xTaskNotify(g_acqTask, NB_REQ_INIT, eSetBits);
-  (void)waitAcqEvent(AE_INIT_DONE, 8000);
-  DBG("[INIT] sensor=%s addr=0x%02X who=0x%02X model=%u i2c=%ukHz burst=%u dflags=0x%08lX\r\n",
+  if (g_acqTask != nullptr)
+  {
+    (void)xTaskNotify(g_acqTask, NB_REQ_INIT, eSetBits);
+    if (!waitAcqEvent(AE_INIT_DONE, 10000))
+      LOG("[WARN] Inisialisasi sensor belum selesai setelah 10 s; boot dilanjutkan");
+  }
+  LOG("[INIT] sensor=%s addr=0x%02X who=0x%02X model=%u i2c=%ukHz burst=%u dflags=0x%08lX",
       g_sensorOk ? "OK" : "GAGAL", (unsigned)s_sens.addr, (unsigned)s_sens.whoami, (unsigned)s_sens.model,
       (unsigned)s_sens.i2cKhz, (unsigned)s_sens.burst, (unsigned long)g_devFlags);
-  DBG("[INIT] CTRL1_XL=0x%02X CTRL2_G=0x%02X CTRL3_C=0x%02X FIFO_CTRL3=0x%02X INT1_CTRL=0x%02X\r\n",
-      (unsigned)s_sens.regs[0], (unsigned)s_sens.regs[1], (unsigned)s_sens.regs[2],
-      (unsigned)s_sens.regs[12], (unsigned)s_sens.regs[15]);
 
   // Langkah 9: BLE
   if (waitLfxo(1500))
   {
     g_bleOk = bleInit();
-    if (!g_bleOk)
+    if (g_bleOk)
+    {
+      LOG("[BLE] Initialization OK (nama %s, MTU maks %u, SoftDevice S140 %u.%u.%u)", BLE_DEVICE_NAME,
+          (unsigned)BLE_MTU_MAX, (unsigned)SD_MAJOR_VERSION, (unsigned)SD_MINOR_VERSION, (unsigned)SD_BUGFIX_VERSION);
+    }
+    else
+    {
       devFlagSet(HM_DF_BLE_INIT_FAIL);
+      logErrBegin();
+      LOG("[ERROR] BLE initialization failed pada langkah: %s", s_bleStep);
+      logErrEnd();
+    }
   }
   else
   {
     devFlagSet(HM_DF_LFXO_FAIL);
+    logErrBegin();
+    LOG("[ERROR] LFXO 32,768 kHz tidak berjalan dalam 1500 ms (LFCLKSTAT=0x%08lX); BLE tidak dimulai",
+        (unsigned long)NRF_CLOCK->LFCLKSTAT);
+    logErrEnd();
   }
   if (g_bleOk)
   {
@@ -2951,14 +4000,16 @@ void setup()
     if (!run)
       devFlagSet(HM_DF_HFXO_FAIL);
     g_hfxoRunning = (run != 0u);
-    if (g_sensorOk)
+    LOG("[CLK] HFXO %s", run ? "berjalan (TIMER3 dari kristal 32 MHz)" : "BELUM berjalan 10 ms setelah request");
+    if (g_sensorOk && g_acqTask != nullptr)
     {
       (void)xTaskNotify(g_acqTask, NB_REQ_VERIFY, eSetBits);
-      (void)waitAcqEvent(AE_VERIFY_DONE, 3000);
+      if (!waitAcqEvent(AE_VERIFY_DONE, 8000))
+        LOG("[WARN] Post-BLE verification belum selesai setelah 8 s");
     }
   }
   s_bootNonce = makeBootNonce();
-  DBG("[INIT] lfxo=%u ble=%u nonce=0x%04X sensor=%u dflags=0x%08lX\r\n", (unsigned)lfxoRunning(),
+  LOG("[INIT] lfxo=%u ble=%u nonce=0x%04X sensor=%u dflags=0x%08lX", (unsigned)lfxoRunning(),
       (unsigned)g_bleOk, (unsigned)s_bootNonce, (unsigned)g_sensorOk, (unsigned long)g_devFlags);
 
   // Langkah 10: siap
@@ -2972,9 +4023,20 @@ void setup()
     writeStatusValue(nowMs);
     buildSummary(false);
     writeSummaryValue(nowMs);
-    Bluefruit.Advertising.start(0);
+    const bool adv = Bluefruit.Advertising.start(0);
+    LOG("[BLE] Advertising %s sebagai %s", adv ? "dimulai" : "GAGAL dimulai", BLE_DEVICE_NAME);
   }
-  DBG("[STATE] %u\r\n", (unsigned)s_lastReportedState);
+  LOG("[STATE] %u", (unsigned)s_lastReportedState);
+  if (g_sensorOk && g_bleOk)
+  {
+    LOG("[SYSTEM] READY (sensor dan BLE tervalidasi; START diterima setelah PC subscribe)");
+  }
+  else
+  {
+    LOG("[SYSTEM] NOT READY: sensor=%s ble=%s device flags=0x%08lX (lihat [ERROR] di atas)",
+        g_sensorOk ? "OK" : "GAGAL", g_bleOk ? "OK" : "GAGAL", (unsigned long)g_devFlags);
+  }
+  logBootClose(); // log boot = awal sampai baris ini
 }
 
 void loop()
@@ -2985,6 +4047,7 @@ void loop()
   { // tanpa BLE hanya status debug
     handleAcqEvents(nowMs);
     debugService(nowMs);
+    logService();
     return;
   }
   handleLinkChanges(nowMs);
@@ -2998,4 +4061,5 @@ void loop()
   stateWatch();
   indService(nowMs);
   debugService(nowMs);
+  logService();
 }
