@@ -1,0 +1,44 @@
+# Virtual environment
+.venv/
+venv/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# PyCharm
+.idea/
+
+# Build
+build/
+dist/
+
+# Environment
+.env
+.env.*
+!.env.example
+
+# Logs
+logs/
+*.log
+
+# Dataset penelitian
+dataset/
+datasets/
+recordings/
+exports/
+raw_data/
+
+# Temporary files
+*.tmp
+*.partial
+*.bak
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+docs/*
+.vscode/
