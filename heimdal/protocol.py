@@ -1,10 +1,3 @@
-"""Protokol BLE HEIMDAL-PENDANT-01 versi 1.
-
-Layout biner mengikuti struct packed little-endian di heimdal_pendant.ino
-(ImuRecord, StatusMsg, SummaryMsg, ConfigMsg). Modul ini hanya berisi konstanta,
-decoding, dan teks penjelasan. Tidak ada I/O di sini.
-"""
-
 from __future__ import annotations
 
 import struct

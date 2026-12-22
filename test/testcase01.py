@@ -1,8 +1,5 @@
-"""Buat salinan jurnal yang sengaja dirusak untuk uji pemulihan offline.
-
-Alat bantu PENGUJIAN_MANUAL.md, tidak dipakai aplikasi dan tidak menyentuh BLE. Jurnal sumber
-hanya dibaca. Semua keluaran masuk ke folder baru yang terpisah dari dataset.
-
+"""
+    test buat membuat kasus uji untuk pemulihan jurnal. Jalankan dari direktori proyek:
     .venv\\Scripts\\python.exe test\\testcase01.py <jurnal.hmj> <folder_baru>
 """
 

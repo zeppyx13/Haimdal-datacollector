@@ -1,9 +1,3 @@
-"""Pengendali aplikasi: satu event loop asyncio persisten di thread BLE.
-
-GUI memanggil metode publik (aman dari thread mana pun) dan membaca `state`, sebuah snapshot
-yang diganti utuh. Tidak ada widget yang disentuh dari sini.
-"""
-
 from __future__ import annotations
 
 import asyncio

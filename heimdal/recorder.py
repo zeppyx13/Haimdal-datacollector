@@ -1,9 +1,3 @@
-"""Perekam satu sesi: antrean terbatas dan thread penulis jurnal.
-
-Callback BLE hanya memanggil `push`. Penulisan disk, decoding, dan deduplikasi terjadi di
-thread penulis. GUI hanya membaca `stats` dan `live_window`.
-"""
-
 from __future__ import annotations
 
 import json

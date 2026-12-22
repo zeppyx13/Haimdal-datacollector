@@ -1,5 +1,3 @@
-"""Warna, huruf, dan QSS tema gelap."""
-
 from __future__ import annotations
 
 from dataclasses import dataclass

@@ -1,9 +1,3 @@
-"""Sesi yang sudah ada di disk: daftar riwayat, pemulihan jurnal, koreksi label, ekspor.
-
-Sampel dan jurnal sumber tidak pernah diubah. Koreksi label hanya menyentuh metadata JSON
-dan indeks, dengan riwayat perubahan.
-"""
-
 from __future__ import annotations
 
 import csv

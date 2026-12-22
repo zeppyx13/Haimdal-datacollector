@@ -1,9 +1,3 @@
-"""Penyimpanan sampel mentah per seq, deteksi celah, dan rekonstruksi waktu.
-
-Nilai int16 dan timestamp disimpan persis seperti yang dikirim perangkat. Tidak ada
-resampling, interpolasi, atau koreksi nilai di modul ini.
-"""
-
 from __future__ import annotations
 
 import struct

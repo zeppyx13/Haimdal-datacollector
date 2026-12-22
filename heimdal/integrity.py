@@ -1,9 +1,3 @@
-"""Keputusan COMPLETE / INCOMPLETE / UNVERIFIED untuk satu sesi.
-
-Bukti kehilangan selalu mengalahkan ketidakpastian. COMPLETE hanya diberikan bila tidak ada
-bukti kehilangan dan tidak ada satu pun keraguan yang tersisa.
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass

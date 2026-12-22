@@ -1,5 +1,3 @@
-"""Hal khusus Windows: suara isyarat, cegah sleep, buka Explorer, dan kerja latar."""
-
 from __future__ import annotations
 
 import ctypes

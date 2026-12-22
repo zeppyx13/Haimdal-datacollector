@@ -1,5 +1,3 @@
-"""Dua grafik dengan sumbu waktu bersama: percepatan dan kecepatan sudut."""
-
 from __future__ import annotations
 
 import os

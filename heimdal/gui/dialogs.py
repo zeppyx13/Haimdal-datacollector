@@ -1,5 +1,3 @@
-"""Dialog identitas percobaan, tinjauan label, dan konfirmasi saat sesi berjalan."""
-
 from __future__ import annotations
 
 from PySide6.QtCore import Qt

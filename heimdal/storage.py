@@ -1,5 +1,3 @@
-"""Berkas di disk: penamaan, CSV sensor, metadata JSON, dan indeks metadata.csv."""
-
 from __future__ import annotations
 
 import csv

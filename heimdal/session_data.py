@@ -1,9 +1,3 @@
-"""Keadaan satu sesi yang dibangun dari frame jurnal.
-
-Perekaman langsung dan pemulihan memakai kode yang sama: apa pun yang diketahui aplikasi
-tentang sebuah sesi harus dapat dibangun ulang dari jurnalnya.
-"""
-
 from __future__ import annotations
 
 import logging

@@ -1,5 +1,3 @@
-"""Jendela utama: menyatukan halaman, membaca snapshot, dan mengatur penutupan yang aman."""
-
 from __future__ import annotations
 
 import logging

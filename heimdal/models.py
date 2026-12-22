@@ -1,5 +1,3 @@
-"""Tipe data bersama: identitas percobaan, status integritas, dan lokasi berkas."""
-
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
@@ -98,8 +96,6 @@ class SessionPaths:
 
 @dataclass(frozen=True)
 class SessionResult:
-    """Hasil finalisasi satu sesi."""
-
     base: str
     status: Integrity
     reasons: tuple[str, ...]

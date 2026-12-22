@@ -1,5 +1,3 @@
-"""Widget kecil yang dipakai bersama: pita status, pemberitahuan, dan deret angka."""
-
 from __future__ import annotations
 
 import time

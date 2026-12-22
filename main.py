@@ -1,5 +1,3 @@
-"""Heimdal Data Collector: titik masuk aplikasi desktop."""
-
 from __future__ import annotations
 
 import logging

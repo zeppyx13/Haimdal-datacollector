@@ -1,5 +1,3 @@
-"""Halaman Riwayat: cari sesi, tinjau grafik dari CSV, koreksi label, pulihkan, dan ekspor."""
-
 from __future__ import annotations
 
 import html

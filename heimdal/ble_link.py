@@ -1,9 +1,3 @@
-"""Satu koneksi GATT ke perangkat: baca, tulis, langganan, dan pencocokan perintah.
-
-Semua metode berjalan di event loop thread BLE. `bleak` diimpor di dalam fungsi supaya
-WinRT pertama kali dimuat di thread BLE, bukan di thread GUI yang dipakai Qt sebagai STA.
-"""
-
 from __future__ import annotations
 
 import asyncio

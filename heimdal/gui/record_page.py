@@ -1,5 +1,3 @@
-"""Halaman Rekam: koneksi, identitas percobaan, kontrol sesi, dan grafik langsung."""
-
 from __future__ import annotations
 
 import html

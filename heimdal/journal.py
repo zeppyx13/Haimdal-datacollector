@@ -1,14 +1,11 @@
-"""Jurnal mentah per sesi (.hmj).
-
-Berkas hanya bertambah di akhir. Setiap payload BLE disimpan utuh sebagai satu frame,
-sehingga batas paket, urutan penerimaan, panjang, dan sumber characteristic tetap ada.
-
-    berkas : MAGIC (8 byte) lalu frame berurutan
+"""File jurnal mentah/sesi (.hmj).
+    file : MAGIC (8 byte) lalu frame berurutan
     frame  : SYNC 4s | source u8 | flags u8 | conn u16 | index u32 | length u32 | t_mono_ns u64
              | payload | crc32 u32 (header + payload)
-
-Semua angka little-endian. `index` naik 1 per frame, `t_mono_ns` adalah jam monoton PC
-dan hanya untuk diagnosis penerimaan.
+    SYNC : b"HMF1"
+    source : 0=header, 1=data, 2=control, 3=status, 4=config, 5=summary, 6=event
+    flags : bit 0=indication, bit 1=outside session
+    conn : nomor koneksi
 """
 
 from __future__ import annotations
